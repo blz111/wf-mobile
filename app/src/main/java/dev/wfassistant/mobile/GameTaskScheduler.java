@@ -7,8 +7,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 final class GameTaskScheduler {
-    private static final int MONITOR_INTERVAL_MS = 5_000;
+    static final int MONITOR_INTERVAL_MS = 5_000;
     static final int INTERACTION_INTERVAL_MS = 300;
+    private static final int RELIC_PERIOD_SECONDS = 5 * 60;
+    private static final int RELIC_WINDOW_SECONDS = 5;
 
     enum State { NORMAL, SELECTING_RELIC }
     enum Decision { WAIT, CHECK_SOON, WAIT_FOR_RELEASE, RETURN_TO_NORMAL, FINISHED }
@@ -35,13 +37,17 @@ final class GameTaskScheduler {
     }
 
     private final List<Task> tasks;
+    private final boolean relicEnabled;
     private final SurvivalRecognition recognition = new SurvivalRecognition();
     private State state = State.NORMAL;
     private Task screenOwner;
     private boolean waitingForRelease;
+    private long candidateRelicMilestone;
+    private long detectedRelicMilestone;
 
     GameTaskScheduler(List<Task> selectedTasks) {
         tasks = new ArrayList<>(selectedTasks);
+        relicEnabled = selectedTasks.stream().anyMatch(task -> task.state() == State.SELECTING_RELIC);
     }
 
     boolean waitingForRelease() {
@@ -50,12 +56,19 @@ final class GameTaskScheduler {
 
     State state() { return state; }
 
-    Tick runFrame(Bitmap frame, Tap tap) throws Exception {
+    boolean isRelicScreen(Bitmap frame) {
+        return frame != null && (recognition.relicSelection(frame)
+                || recognition.relicConfirmation(frame) != SurvivalRecognition.Confirmation.NONE);
+    }
+
+    Tick runFrame(Bitmap frame, boolean relicScreen, long survivalSeconds, Tap tap) throws Exception {
         waitingForRelease = false;
+        if (relicEnabled) {
+            if (survivalSeconds >= 0) candidateRelicMilestone = relicMilestone(survivalSeconds);
+            if (relicScreen && candidateRelicMilestone > 0) detectedRelicMilestone = candidateRelicMilestone;
+        }
         if (screenOwner == null && frame != null) {
-            state = recognition.relicSelection(frame)
-                    || recognition.relicConfirmation(frame) != SurvivalRecognition.Confirmation.NONE
-                    ? State.SELECTING_RELIC : State.NORMAL;
+            state = relicScreen ? State.SELECTING_RELIC : State.NORMAL;
             if (state != State.NORMAL) pauseNormalTasks();
             for (Task task : tasks) {
                 if (state == State.NORMAL || task.state() != state) continue;
@@ -65,8 +78,9 @@ final class GameTaskScheduler {
         }
 
         String status = state != State.NORMAL && screenOwner == null ? "选核桃页面 · 等待返回普通状态" : null;
-        int delay = tasks.stream().anyMatch(task -> task.state() == State.NORMAL)
-                ? INTERACTION_INTERVAL_MS : MONITOR_INTERVAL_MS;
+        boolean searchingForRelic = candidateRelicMilestone > 0 && candidateRelicMilestone != detectedRelicMilestone;
+        boolean waitingForUnmanagedRelicScreen = state == State.SELECTING_RELIC && screenOwner == null;
+        int delay = searchingForRelic || waitingForUnmanagedRelicScreen ? INTERACTION_INTERVAL_MS : MONITOR_INTERVAL_MS;
         List<Task> scheduled = screenOwner != null ? List.of(screenOwner)
                 : state == State.NORMAL ? List.copyOf(tasks) : List.of();
         for (Task task : scheduled) {
@@ -93,6 +107,13 @@ final class GameTaskScheduler {
             }
         }
         return new Tick(status, delay, tasks.isEmpty());
+    }
+
+    private static long relicMilestone(long survivalSeconds) {
+        long secondsInPeriod = survivalSeconds % RELIC_PERIOD_SECONDS;
+        long milestone = survivalSeconds - secondsInPeriod;
+        if (secondsInPeriod >= RELIC_PERIOD_SECONDS - RELIC_WINDOW_SECONDS) return milestone + RELIC_PERIOD_SECONDS;
+        return secondsInPeriod <= RELIC_WINDOW_SECONDS ? milestone : 0;
     }
 
     void pauseNormalTasks() throws Exception {

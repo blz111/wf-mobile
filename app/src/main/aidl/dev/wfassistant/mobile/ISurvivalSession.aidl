@@ -10,7 +10,7 @@ interface ISurvivalSession {
     int phase() = 3;
     void touch(int action, in int[] ids, in float[] xs, in float[] ys) = 4;
     void closeGame() = 5;
-    boolean startSurvival(boolean relicEnabled, int relicLimit, String macroJson) = 6;
+    boolean startSurvival(boolean relicEnabled, int relicLimit, String macroJson, long pauseAtSeconds) = 6;
     void stopSurvival() = 7;
     boolean saveScreenshot(in ParcelFileDescriptor output) = 8;
     void setPreviewSurface(in Surface surface, int width, int height) = 9;
@@ -27,5 +27,6 @@ interface ISurvivalSession {
     void manualGamepadKey(int keyCode, boolean pressed) = 19;
     void manualGamepadStick(boolean right, float x, float y) = 20;
     void releaseManualGamepad() = 21;
+    long lastSurvivalSeconds() = 22;
     void destroy() = 16777114;
 }

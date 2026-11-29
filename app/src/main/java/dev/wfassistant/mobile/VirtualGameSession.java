@@ -61,7 +61,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private static final int GAME_TASK_WATCH_MS = 1_500;
     private static final int INPUT_RELEASE_RETRIES = 3;
     private static final int INPUT_RELEASE_RETRY_MS = 200;
-    private static final String INPUT_RELEASE_PENDING = " · 宏输入释放待重试";
+    private static final String INPUT_RELEASE_PENDING = " · 输入释放待重试";
     private static final int DISPLAY_ALWAYS_UNLOCKED = 1 << 9;
     private static final String GAME = "com.digitalextremes.warframemobile";
     private static final DateTimeFormatter LOG_TIME = DateTimeFormatter.ofPattern("HH:mm:ss");
@@ -84,8 +84,11 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private long logSequence;
     private volatile String message = "Shizuku 已连接";
     private volatile int phase = CLOSED;
+    private volatile long lastSurvivalSeconds = SurvivalClock.UNREADABLE;
     private volatile boolean manualTakeover;
     private final ControllerInput manualController = new ControllerInput();
+    private final ControllerInput pauseController = new ControllerInput();
+    private final SurvivalClock survivalClock = new SurvivalClock();
     private VirtualDisplay display;
     private VirtualGameDisplay virtualGameDisplay;
     private volatile GpuPreview renderer;
@@ -105,6 +108,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private ScheduledFuture<?> gameTaskWatch;
     private GameTaskScheduler taskScheduler;
     private GameTaskScheduler releasingTasks;
+    private TimedPause timedPause;
     private long lastManualTouch;
     private long gestureStart;
     private int[] activeIds;
@@ -128,6 +132,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     }
 
     @Override public String status() { return message; }
+    @Override public long lastSurvivalSeconds() { return lastSurvivalSeconds; }
     @Override public int phase() { return phase; }
     @Override public boolean manualTakeover() { return manualTakeover; }
 
@@ -351,13 +356,13 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             Object task = findGameTask(id, false);
             if (task == null) restoreMovedTask(id);
             else trackGameTask(task, id);
-            if (phase == READY && releasingTasks != null) {
+            if (phase == READY && (releasingTasks != null || pauseController.hasActiveInput())) {
                 ComponentName top = previewActivity(task);
                 if (top != null && GAME.equals(top.getPackageName()) && tryReleaseTaskInputs() == null) {
                     if (message.endsWith(INPUT_RELEASE_PENDING)) {
                         message = message.substring(0, message.length() - INPUT_RELEASE_PENDING.length());
                     }
-                    logEvent("已完成宏输入释放");
+                    logEvent("已完成任务输入释放");
                 }
             }
         } catch (Exception error) {
@@ -485,11 +490,15 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         });
     }
 
-    @Override public boolean startSurvival(boolean relicEnabled, int limit, String macroJson) {
+    @Override public boolean startSurvival(boolean relicEnabled, int limit, String macroJson, long pauseAtSeconds) {
         return requestOnWorker(() -> {
             if (phase != READY || manualTakeover) return false;
             if (limit < 0) {
                 message = "开核桃数需要是非负整数";
+                return false;
+            }
+            if (pauseAtSeconds < 0 || pauseAtSeconds > TimedPause.MAX_SECONDS) {
+                message = "定时暂停时长无效";
                 return false;
             }
             try {
@@ -500,11 +509,17 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                     SkillMacro macro = SkillMacro.fromJson(new JSONObject(macroJson));
                     tasks.add(new MacroTask(macro, worker, new MacroInput(), this::logEvent, this::failTasks));
                 }
-                if (tasks.isEmpty()) return false;
+                if (tasks.isEmpty() && pauseAtSeconds == 0) return false;
+                lastSurvivalSeconds = SurvivalClock.UNREADABLE;
+                timedPause = pauseAtSeconds == 0 ? null : new TimedPause(pauseAtSeconds);
                 taskScheduler = new GameTaskScheduler(tasks);
                 phase = RUNNING;
                 List<String> progress = new ArrayList<>();
                 for (GameTaskScheduler.Task task : tasks) progress.add(task.progress());
+                if (timedPause != null) {
+                    progress.add("定时暂停 · 游戏内 " + pauseAtSeconds / 60 + " 分钟");
+                    message = "定时暂停已启用 · 等待生存计时";
+                }
                 startTaskLog("开始任务 · " + String.join(" · ", progress));
                 pending = worker.schedule(this::scan, 0, TimeUnit.MILLISECONDS);
                 return true;
@@ -520,12 +535,14 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             if (manualTakeover == enabled) return true;
             try {
                 if (enabled) {
-                    if ((phase != READY && phase != RUNNING) || releasingTasks != null) return false;
+                    if ((phase != READY && phase != RUNNING)
+                            || releasingTasks != null || pauseController.hasActiveInput()) return false;
                     checkTarget();
                     if (taskScheduler != null) {
                         taskScheduler.pauseNormalTasks();
                         cancelPending();
                     }
+                    if (timedPause != null) timedPause.reached(SurvivalClock.UNREADABLE, SystemClock.elapsedRealtime());
                     cancelTouches();
                     manualTakeover = true;
                     message = taskScheduler == null ? "手动接管中" : "手动接管中 · 任务已暂停";
@@ -626,6 +643,23 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         }
 
         @Override public void resetController() throws Exception { controller.reset(); }
+
+        @Override public String describeTemporaryRejection(Exception error) {
+            if (error instanceof InputRejectedException rejected && rejected.getCause() == null) {
+                return rejected.getMessage() + " · " + inputWindowDetails();
+            }
+            if (!(error instanceof ControllerReleaseException)) return null;
+            List<String> details = new ArrayList<>();
+            for (Throwable failure : error.getSuppressed()) {
+                if (!(failure instanceof InputRejectedException rejected) || rejected.getCause() != null) return null;
+                details.add(rejected.getMessage());
+            }
+            return String.join(" · ", details) + " · " + inputWindowDetails();
+        }
+    }
+
+    private static final class ControllerReleaseException extends IOException {
+        ControllerReleaseException() { super("释放手柄输入失败"); }
     }
 
     private record StickPosition(float x, float y) {
@@ -659,10 +693,14 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             right = nextRight;
         }
 
+        private boolean hasActiveInput() {
+            return !keysDown.isEmpty() || !left.equals(StickPosition.CENTER) || !right.equals(StickPosition.CENTER);
+        }
+
         private void reset() throws Exception {
             boolean sticksMoved = !left.equals(StickPosition.CENTER) || !right.equals(StickPosition.CENTER);
             if (keysDown.isEmpty() && !sticksMoved) return;
-            IOException failure = new IOException("释放手柄输入失败");
+            IOException failure = new ControllerReleaseException();
             for (int key : List.copyOf(keysDown.keySet())) {
                 try {
                     releaseKey(key);
@@ -705,15 +743,23 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             }
             checkTarget();
             screenshot = copyFrame();
+            boolean relicScreen = scheduler.isRelicScreen(screenshot);
+            long clock = scheduler.state() == GameTaskScheduler.State.NORMAL && !relicScreen
+                    ? readSurvivalClock(screenshot) : SurvivalClock.UNREADABLE;
+            if (timedPause != null && timedPause.reached(clock, SystemClock.elapsedRealtime())
+                    && sendTimedPause(scheduler, clock)) {
+                beginTaskStop("定时暂停 · 生存 " + clock / 60 + " 分 " + clock % 60 + " 秒 · 已发送 START");
+                return;
+            }
             GameTaskScheduler.State previous = scheduler.state();
-            GameTaskScheduler.Tick tick = scheduler.runFrame(screenshot, this::tapWhenIdle);
+            GameTaskScheduler.Tick tick = scheduler.runFrame(screenshot, relicScreen, clock, this::tapWhenIdle);
             if (previous != scheduler.state()) logEvent(scheduler.state() == GameTaskScheduler.State.NORMAL
                     ? "返回普通状态" : "识别到选核桃页面");
             if (tick.status() != null && !tick.status().equals(message)) {
                 message = tick.status();
                 if (!message.startsWith("等待选核桃页面") && !message.startsWith("普通状态")) logEvent(message);
             }
-            if (tick.finished()) {
+            if (tick.finished() && timedPause == null) {
                 taskScheduler = null;
                 phase = READY;
                 return;
@@ -724,6 +770,43 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         } finally {
             if (screenshot != null) screenshot.recycle();
         }
+    }
+
+    private boolean sendTimedPause(GameTaskScheduler scheduler, long clock) throws Exception {
+        scheduler.pauseNormalTasks();
+        releaseTouches();
+        if (!confirmSurvivalFrame(scheduler, clock)) return false;
+        logEvent("定时暂停 · 已释放输入，轻推左摇杆");
+        try {
+            pauseController.moveStick(SkillMacro.Stick.LEFT, new StickPosition(0, -0.65f));
+            SystemClock.sleep(120);
+            pauseController.moveStick(SkillMacro.Stick.LEFT, StickPosition.CENTER);
+            if (!confirmSurvivalFrame(scheduler, clock)) return false;
+            pauseController.pressKey(KeyEvent.KEYCODE_BUTTON_START);
+            SystemClock.sleep(65);
+            return true;
+        } finally {
+            pauseController.reset();
+        }
+    }
+
+    private boolean confirmSurvivalFrame(GameTaskScheduler scheduler, long lastClock) throws Exception {
+        checkTarget();
+        Bitmap frame = copyFrame();
+        if (frame == null) return false;
+        try {
+            if (scheduler.isRelicScreen(frame)) return false;
+            long clock = readSurvivalClock(frame);
+            return clock >= lastClock && clock <= lastClock + 1;
+        } finally {
+            frame.recycle();
+        }
+    }
+
+    private long readSurvivalClock(Bitmap frame) {
+        long clock = survivalClock.read(frame);
+        if (clock >= 0) lastSurvivalSeconds = clock;
+        return clock;
     }
 
     private void failTasks(Exception error) {
@@ -820,7 +903,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         } catch (InputRejectedException error) {
             cancelTouches();
             String detail = operation + " · 坐标 (" + point.x + ", " + point.y + ") · "
-                    + error.getMessage() + " · " + touchWindowDetails() + " · 继续识别游戏画面";
+                    + error.getMessage() + " · " + inputWindowDetails() + " · 继续识别游戏画面";
             Log.w("WarframeInput", detail, error);
             logEvent(detail);
             return TapResult.REJECTED;
@@ -830,7 +913,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         }
     }
 
-    private String touchWindowDetails() {
+    private String inputWindowDetails() {
         Display target = display.getDisplay();
         String window;
         try {
@@ -983,14 +1066,19 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     }
 
     private void cancelTouches() {
-        if (activeIds == null) return;
         try {
-            emitTouch(MotionEvent.ACTION_CANCEL, activeIds, activeXs, activeYs);
+            releaseTouches();
         } catch (Exception error) {
             Log.w("WarframeSurvival", "Could not cancel touch gesture", error);
         } finally {
             activeIds = null;
         }
+    }
+
+    private void releaseTouches() throws Exception {
+        if (activeIds == null) return;
+        emitTouch(MotionEvent.ACTION_CANCEL, activeIds, activeXs, activeYs);
+        activeIds = null;
     }
 
     @Override public void stopSurvival() {
@@ -1002,6 +1090,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
 
     private void beginTaskStop(String result) {
         cancelPending();
+        timedPause = null;
         detachTasks();
         completeTaskStop(result, INPUT_RELEASE_RETRIES);
     }
@@ -1010,7 +1099,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         pending = null;
         Exception failure = tryReleaseTaskInputs();
         if (failure != null && retries > 0) {
-            message = "正在停止任务 · 释放宏输入";
+            message = "正在停止任务 · 释放输入";
             pending = worker.schedule(() -> completeTaskStop(result, retries - 1),
                     INPUT_RELEASE_RETRY_MS, TimeUnit.MILLISECONDS);
             return;
@@ -1019,7 +1108,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         if (failure != null) {
             Exception detail = failure.getSuppressed().length > 0
                     && failure.getSuppressed()[0] instanceof Exception suppressed ? suppressed : failure;
-            logEvent("释放宏输入失败 · " + detail.getMessage());
+            logEvent("释放任务输入失败 · " + detail.getMessage());
             status += INPUT_RELEASE_PENDING;
         }
         if (!status.equals(message)) logEvent(status);
@@ -1082,9 +1171,11 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     }
 
     private void releaseTaskInputs() throws Exception {
-        if (releasingTasks == null) return;
-        releasingTasks.pauseNormalTasks();
-        releasingTasks = null;
+        if (releasingTasks != null) {
+            releasingTasks.pauseNormalTasks();
+            releasingTasks = null;
+        }
+        pauseController.reset();
     }
 
     private Exception tryReleaseTaskInputs() {
@@ -1092,13 +1183,15 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             releaseTaskInputs();
             return null;
         } catch (Exception error) {
-            Log.w("WarframeSurvival", "Could not release macro input", error);
+            Log.w("WarframeSurvival", "Could not release task input", error);
             return error;
         }
     }
 
     private void release() {
         cancelPending();
+        timedPause = null;
+        lastSurvivalSeconds = SurvivalClock.UNREADABLE;
         if (powerKeepAlive != null) powerKeepAlive.cancel(false);
         powerKeepAlive = null;
         if (gameTaskWatch != null) gameTaskWatch.cancel(false);
@@ -1108,6 +1201,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         detachTasks();
         tryReleaseTaskInputs();
         releasingTasks = null;
+        pauseController.clear();
         if (manualTakeover) {
             try {
                 manualController.reset();

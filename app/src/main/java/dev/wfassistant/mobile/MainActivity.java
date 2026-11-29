@@ -35,6 +35,7 @@ import android.view.WindowInsetsController;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -61,6 +62,7 @@ import java.util.function.Consumer;
 public final class MainActivity extends Activity {
     private static final int REQUEST_NOTIFICATIONS = 1;
     private static final int TASK_TAB = 0, MACRO_TAB = 1, TAKEOVER_TAB = 2, LOG_TAB = 3;
+    private static final int RELIC_SETTINGS = 0, MACRO_SETTINGS = 1, PAUSE_SETTINGS = 2;
     private static final int INK = 0xff18312c, ACCENT = 0xff216958, PALE = 0xffe1eee8;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService statusWorker = Executors.newSingleThreadExecutor();
@@ -73,6 +75,8 @@ public final class MainActivity extends Activity {
     private final boolean[] feedbackBusy = new boolean[2];
     private final Boolean[] feedbackMuted = new Boolean[2];
     private int phase = VirtualGameSession.CLOSED;
+    private String statusMessage = "";
+    private long lastSurvivalSeconds = SurvivalClock.UNREADABLE;
     private FrameLayout smallPreview, fullPreview;
     private ScrollView compact;
     private TextView state, taskLog, pickingHint;
@@ -84,11 +88,11 @@ public final class MainActivity extends Activity {
     private VirtualGamepadView gamepad;
     private final Button[] tabs = new Button[4];
     private final LinearLayout[] panels = new LinearLayout[4];
-    private LinearLayout tabContent, relicSettings, macroSettings, quickPanel, footer;
-    private TextView relicLabel, macroLabel;
-    private CheckBox relicTask, macroTask;
-    private EditText relicLimit;
-    private Spinner macroPicker;
+    private LinearLayout tabContent, relicSettings, macroSettings, pauseSettings, quickPanel, footer;
+    private TextView relicLabel, macroLabel, pauseLabel;
+    private CheckBox relicTask, macroTask, pauseTask;
+    private EditText relicLimit, pauseDuration;
+    private Spinner macroPicker, pauseUnit;
     private MacroEditor macroEditor;
     private int activeTab = TASK_TAB;
     private Consumer<Point> pointReceiver;
@@ -293,10 +297,13 @@ public final class MainActivity extends Activity {
         taskSplit.addView(settings, settingsSize);
         LinearLayout relicRow = row(taskList);
         LinearLayout macroRow = row(taskList);
-        relicTask = taskCheck(relicRow, "识别核桃", "relic_task_enabled", true);
-        macroTask = taskCheck(macroRow, "技能宏", "macro_task_enabled", false);
-        relicLabel = taskLabel(relicRow, "识别核桃", () -> selectTask(false));
-        macroLabel = taskLabel(macroRow, "技能宏", () -> selectTask(true));
+        LinearLayout pauseRow = row(taskList);
+        relicTask = taskCheck(relicRow, "识别核桃", "relic_task_enabled", true, RELIC_SETTINGS);
+        macroTask = taskCheck(macroRow, "技能宏", "macro_task_enabled", false, MACRO_SETTINGS);
+        pauseTask = taskCheck(pauseRow, "定时暂停", "pause_task_enabled", false, PAUSE_SETTINGS);
+        relicLabel = taskLabel(relicRow, "识别核桃", () -> selectTask(RELIC_SETTINGS));
+        macroLabel = taskLabel(macroRow, "技能宏", () -> selectTask(MACRO_SETTINGS));
+        pauseLabel = taskLabel(pauseRow, "定时暂停", () -> selectTask(PAUSE_SETTINGS));
         relicSettings = column(settings);
         TextView relicLimitLabel = Screen.text(relicSettings, "开核桃数");
         relicLimit = new EditText(this);
@@ -313,7 +320,24 @@ public final class MainActivity extends Activity {
         macroPicker.setContentDescription("使用的宏");
         macroSettings.addView(macroPicker, new LinearLayout.LayoutParams(-1, dp(42)));
         Screen.button(macroSettings, "编辑宏", () -> showTab(MACRO_TAB));
-        selectTask(false);
+        pauseSettings = column(settings);
+        TextView pauseDurationLabel = Screen.text(pauseSettings, "游戏内生存时长");
+        pauseDuration = new EditText(this);
+        pauseDuration.setId(View.generateViewId());
+        pauseDurationLabel.setLabelFor(pauseDuration.getId());
+        pauseDuration.setSingleLine();
+        pauseDuration.setInputType(InputType.TYPE_CLASS_NUMBER);
+        pauseDuration.setText(String.valueOf(getPreferences(MODE_PRIVATE).getInt("pause_duration", 30)));
+        pauseSettings.addView(pauseDuration, new LinearLayout.LayoutParams(-1, -2));
+        pauseUnit = new Spinner(this, Spinner.MODE_DROPDOWN);
+        pauseUnit.setContentDescription("时长单位");
+        ArrayAdapter<String> pauseUnits = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item,
+                new String[]{"分钟", "小时"});
+        pauseUnits.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        pauseUnit.setAdapter(pauseUnits);
+        pauseUnit.setSelection(getPreferences(MODE_PRIVATE).getBoolean("pause_hours", false) ? 1 : 0);
+        pauseSettings.addView(pauseUnit, new LinearLayout.LayoutParams(-1, dp(42)));
+        selectTask(RELIC_SETTINGS);
 
         macroEditor = new MacroEditor(panels[MACRO_TAB], this::pickPoint, this::refreshMacroPicker, this::macroDeleted);
         refreshMacroPicker(getPreferences(MODE_PRIVATE).getInt("selected_macro", 0));
@@ -390,14 +414,14 @@ public final class MainActivity extends Activity {
         showTab(TASK_TAB);
     }
 
-    private CheckBox taskCheck(LinearLayout row, String title, String preference, boolean fallback) {
+    private CheckBox taskCheck(LinearLayout row, String title, String preference, boolean fallback, int settings) {
         CheckBox box = new CheckBox(this);
         box.setContentDescription("启用" + title);
         box.setChecked(getPreferences(MODE_PRIVATE).getBoolean(preference, fallback));
         row.addView(box, new LinearLayout.LayoutParams(dp(38), dp(48)));
         box.setOnCheckedChangeListener((button, checked) -> {
             getPreferences(MODE_PRIVATE).edit().putBoolean(preference, checked).apply();
-            selectTask(button == macroTask);
+            selectTask(settings);
             updateControls();
         });
         return box;
@@ -415,11 +439,13 @@ public final class MainActivity extends Activity {
         return label;
     }
 
-    private void selectTask(boolean selectMacro) {
-        relicSettings.setVisibility(selectMacro ? View.GONE : View.VISIBLE);
-        macroSettings.setVisibility(selectMacro ? View.VISIBLE : View.GONE);
-        relicLabel.setBackground(selectMacro ? null : card(PALE, 8));
-        macroLabel.setBackground(selectMacro ? card(PALE, 8) : null);
+    private void selectTask(int settings) {
+        relicSettings.setVisibility(settings == RELIC_SETTINGS ? View.VISIBLE : View.GONE);
+        macroSettings.setVisibility(settings == MACRO_SETTINGS ? View.VISIBLE : View.GONE);
+        pauseSettings.setVisibility(settings == PAUSE_SETTINGS ? View.VISIBLE : View.GONE);
+        relicLabel.setBackground(settings == RELIC_SETTINGS ? card(PALE, 8) : null);
+        macroLabel.setBackground(settings == MACRO_SETTINGS ? card(PALE, 8) : null);
+        pauseLabel.setBackground(settings == PAUSE_SETTINGS ? card(PALE, 8) : null);
     }
 
     private void showTab(int tab) {
@@ -525,13 +551,28 @@ public final class MainActivity extends Activity {
             limit = !relicEnabled || text.isEmpty() ? 0 : Integer.parseInt(text);
             if (limit < 0) throw new NumberFormatException();
         } catch (NumberFormatException error) {
-            selectTask(false);
+            selectTask(RELIC_SETTINGS);
             relicLimit.setError("请输入有效的非负整数");
             return;
         }
         if (relicEnabled) {
             getPreferences(MODE_PRIVATE).edit().putInt("relic_limit", limit).apply();
             relicLimit.setText(String.valueOf(limit));
+        }
+        long pauseAtSeconds = 0;
+        if (pauseTask.isChecked()) {
+            boolean hours = pauseUnit.getSelectedItemPosition() == 1;
+            try {
+                int duration = Integer.parseInt(pauseDuration.getText().toString().trim());
+                pauseAtSeconds = duration * (hours ? 3600L : 60L);
+                if (duration <= 0 || pauseAtSeconds > TimedPause.MAX_SECONDS) throw new NumberFormatException();
+                getPreferences(MODE_PRIVATE).edit().putInt("pause_duration", duration)
+                        .putBoolean("pause_hours", hours).apply();
+            } catch (NumberFormatException error) {
+                selectTask(PAUSE_SETTINGS);
+                pauseDuration.setError("请输入有效的正整数");
+                return;
+            }
         }
         String macroJson = "";
         if (macroTask.isChecked()) {
@@ -550,9 +591,10 @@ public final class MainActivity extends Activity {
             getPreferences(MODE_PRIVATE).edit().putInt("selected_macro", selected).apply();
         }
         relicLimit.clearFocus();
+        pauseDuration.clearFocus();
         WindowInsetsController bars = getWindow().getInsetsController();
         if (bars != null) bars.hide(WindowInsets.Type.ime());
-        BackgroundTaskService.start(this, relicEnabled, limit, macroJson);
+        BackgroundTaskService.start(this, relicEnabled, limit, macroJson, pauseAtSeconds);
     }
 
     private void setExpanded(boolean show) {
@@ -715,12 +757,14 @@ public final class MainActivity extends Activity {
                 int currentPhase = active.phase();
                 boolean takingOver = active.manualTakeover();
                 String message = active.status();
+                long survivalSeconds = active.lastSurvivalSeconds();
                 boolean frameAvailable = currentPhase != VirtualGameSession.CLOSED && active.hasFrame();
                 String log = readLog ? active.taskLog() : null;
                 ui.post(() -> {
                     if (session != active || !visible) return;
                     phase = currentPhase;
                     takeoverActive = takingOver;
+                    lastSurvivalSeconds = survivalSeconds;
                     if (showStatus(message) && expanded && message.startsWith("操作失败")) {
                         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
                     }
@@ -749,10 +793,15 @@ public final class MainActivity extends Activity {
     }
 
     private boolean showStatus(String message) {
+        boolean changed = !message.equals(statusMessage);
+        statusMessage = message;
         String text = "状态：" + message;
-        if (text.contentEquals(state.getText())) return false;
-        state.setText(text);
-        return true;
+        if (lastSurvivalSeconds >= 0) {
+            text += String.format(Locale.ROOT, " · 生存计时 %02d:%02d",
+                    lastSurvivalSeconds / 60, lastSurvivalSeconds % 60);
+        }
+        if (!text.contentEquals(state.getText())) state.setText(text);
+        return changed;
     }
 
     private void readFeedback() {
@@ -857,6 +906,7 @@ public final class MainActivity extends Activity {
             session = active;
             touching = hasGameFrame = false;
             phase = VirtualGameSession.CLOSED;
+            lastSurvivalSeconds = SurvivalClock.UNREADABLE;
             preview.setAlpha(0);
             for (int i = 0; i < feedbackBusy.length; i++) {
                 feedbackBusy[i] = false;
@@ -882,12 +932,16 @@ public final class MainActivity extends Activity {
         close.setEnabled(connected && phase != VirtualGameSession.CLOSED);
         start.setEnabled(connected && (running || phase == VirtualGameSession.READY && !takeoverActive
                 && !takeoverSwitching
-                && !gameConnection.hasBackgroundTask() && (relicTask.isChecked() || macroTask.isChecked())));
+                && !gameConnection.hasBackgroundTask()
+                && (relicTask.isChecked() || macroTask.isChecked() || pauseTask.isChecked())));
         start.setAlpha(start.isEnabled() ? 1 : 0.55f);
         start.setText(running ? "停止任务" : "开始任务");
         relicTask.setEnabled(!running);
         macroTask.setEnabled(!running);
         relicLimit.setEnabled(!running);
+        pauseTask.setEnabled(!running);
+        pauseDuration.setEnabled(!running);
+        pauseUnit.setEnabled(!running);
         macroPicker.setEnabled(!running && !macroEditor.macros().isEmpty());
         screenshot.setEnabled(hasFrame && !saving);
         lockScreen.setEnabled(connected);

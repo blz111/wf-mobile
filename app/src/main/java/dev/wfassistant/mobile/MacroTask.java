@@ -15,11 +15,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 final class MacroTask implements GameTaskScheduler.Task {
+    private static final int INPUT_RETRY_MS = 500;
+
     interface Input {
         boolean isIdle();
         boolean press(SkillMacro.Action action) throws Exception;
         void release(SkillMacro.Action action) throws Exception;
         void resetController() throws Exception;
+        default String describeTemporaryRejection(Exception error) { return null; }
     }
 
     private final SkillMacro macro;
@@ -32,6 +35,7 @@ final class MacroTask implements GameTaskScheduler.Task {
     private ScheduledFuture<?> pending;
     private SkillMacro.Action pressed;
     private int actionIndex;
+    private int inputRejections;
     private boolean running;
     private boolean loggedJoystick;
 
@@ -57,15 +61,19 @@ final class MacroTask implements GameTaskScheduler.Task {
             log.accept("执行技能宏 · " + macro.name());
             pending = worker.schedule(this::advance, 0, TimeUnit.MILLISECONDS);
         }
-        return new Step(Decision.CHECK_SOON, running ? "普通状态 · 技能宏 " + macro.name()
+        return new Step(running ? Decision.WAIT : Decision.WAIT_FOR_RELEASE, running ? "普通状态 · 技能宏 " + macro.name()
                 : "普通状态 · 等待手动输入结束");
     }
 
     private void advance() {
         pending = null;
         if (!running) return;
+        SkillMacro.Action action = pressed;
+        boolean releasingPrevious = action != null;
         try {
             releasePressed();
+            action = null;
+            releasingPrevious = false;
             if (!input.isIdle()) {
                 pause();
                 return;
@@ -74,7 +82,7 @@ final class MacroTask implements GameTaskScheduler.Task {
                 input.resetController();
                 actionIndex = 0;
             }
-            SkillMacro.Action action = macro.actions().get(actionIndex);
+            action = macro.actions().get(actionIndex);
             if (action.kind().isRelease()) {
                 input.release(action);
             } else if (action.kind() != SkillMacro.Kind.WAIT) {
@@ -91,11 +99,26 @@ final class MacroTask implements GameTaskScheduler.Task {
                     loggedJoystick = true;
                 }
             }
+            if (inputRejections > 0) log.accept("技能宏已恢复 · " + macro.name());
+            inputRejections = 0;
             actionIndex++;
             int delay = !hasDelay && actionIndex == macro.actions().size() ? 16 : action.milliseconds();
             pending = worker.schedule(this::advance, delay, TimeUnit.MILLISECONDS);
         } catch (Exception error) {
-            onFailure.accept(error);
+            String detail = input.describeTemporaryRejection(error);
+            if (detail == null) {
+                onFailure.accept(error);
+                return;
+            }
+            if (inputRejections++ % 20 == 0) {
+                String operation = "释放手柄输入";
+                if (action != null) {
+                    operation = (releasingPrevious ? "释放第 " + actionIndex : "执行第 " + (actionIndex + 1))
+                            + " 步 · " + action.describe();
+                }
+                log.accept("技能宏输入暂未送达 · " + operation + " · " + detail + " · 正在重试");
+            }
+            pending = worker.schedule(this::advance, INPUT_RETRY_MS, TimeUnit.MILLISECONDS);
         }
     }
 
@@ -103,6 +126,7 @@ final class MacroTask implements GameTaskScheduler.Task {
         if (pending != null) pending.cancel(false);
         pending = null;
         actionIndex = 0;
+        inputRejections = 0;
         if (running) log.accept("暂停技能宏 · " + macro.name());
         running = false;
         try {

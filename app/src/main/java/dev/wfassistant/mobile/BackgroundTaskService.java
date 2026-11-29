@@ -39,7 +39,7 @@ public final class BackgroundTaskService extends Service {
     private long logCursor;
     private boolean foreground, finishing;
 
-    static void start(Context context, boolean relic, int limit, String macroJson) {
+    static void start(Context context, boolean relic, int limit, String macroJson, long pauseAtSeconds) {
         GameConnection connection = AssistantApplication.connection(context);
         if (!connection.beginBackgroundTask()) return;
         TaskHistory history = new TaskHistory(context);
@@ -57,7 +57,8 @@ public final class BackgroundTaskService extends Service {
         }
         try {
             context.startForegroundService(new Intent(context, BackgroundTaskService.class).setAction(START)
-                    .putExtra("relic", relic).putExtra("limit", limit).putExtra("macro", macroJson));
+                    .putExtra("relic", relic).putExtra("limit", limit).putExtra("macro", macroJson)
+                    .putExtra("pauseAtSeconds", pauseAtSeconds));
         } catch (RuntimeException error) {
             String reason = "系统拒绝启动后台任务 · " + error.getMessage();
             history.finish(history.read(), reason);
@@ -112,9 +113,10 @@ public final class BackgroundTaskService extends Service {
         boolean relic = intent.getBooleanExtra("relic", false);
         int limit = intent.getIntExtra("limit", 0);
         String macro = intent.getStringExtra("macro");
+        long pauseAtSeconds = intent.getLongExtra("pauseAtSeconds", 0);
         worker.execute(() -> {
             try {
-                boolean started = active.startSurvival(relic, limit, macro);
+                boolean started = active.startSurvival(relic, limit, macro, pauseAtSeconds);
                 readSession(active, started);
             } catch (RemoteException | RuntimeException error) {
                 connectionLost(error);
