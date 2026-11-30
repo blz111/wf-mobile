@@ -23,7 +23,7 @@ import java.util.concurrent.Executors;
 
 public final class BackgroundTaskService extends Service {
     private static final String START = "dev.wfassistant.mobile.START_BACKGROUND_TASK";
-    private static final String STOP = "dev.wfassistant.mobile.STOP_BACKGROUND_TASK";
+    private static final String LOCK_SCREEN = "dev.wfassistant.mobile.LOCK_SCREEN_FROM_NOTIFICATION";
     private static final String CHANNEL = "running_task";
     private static final int NOTIFICATION_ID = 1;
 
@@ -76,15 +76,23 @@ public final class BackgroundTaskService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
-        if (STOP.equals(action)) {
-            if (session != null && !finishing) {
-                ISurvivalSession active = session;
-                worker.execute(() -> stopSession(active));
-            } else if (session == null) stopSelf();
+        if (LOCK_SCREEN.equals(action)) {
+            ISurvivalSession active = session;
+            if (active != null && !finishing) {
+                worker.execute(() -> {
+                    try {
+                        active.lockScreen();
+                    } catch (RemoteException | RuntimeException error) {
+                        Log.w("WarframeSurvival", "Could not lock screen from notification", error);
+                    }
+                });
+            } else if (header == null) {
+                stopSelf(startId);
+            }
             return START_NOT_STICKY;
         }
         if (!START.equals(action) || !connection.hasBackgroundTask()) {
-            stopSelf();
+            if (header == null) stopSelf(startId);
             return START_NOT_STICKY;
         }
         if (header != null) return START_NOT_STICKY;
@@ -131,13 +139,13 @@ public final class BackgroundTaskService extends Service {
         PendingIntent open = PendingIntent.getActivity(this, 0,
                 new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE);
-        PendingIntent stop = PendingIntent.getService(this, 0,
-                new Intent(this, BackgroundTaskService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent lock = PendingIntent.getService(this, 0,
+                new Intent(this, BackgroundTaskService.class).setAction(LOCK_SCREEN), PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_task_notification).setContentTitle("Warframe 生存任务")
                 .setContentText("后台运行中 · 可以锁屏").setOngoing(true).setOnlyAlertOnce(true)
                 .setContentIntent(open).setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-                .addAction(new Notification.Action.Builder(null, "停止任务", stop).build()).build();
+                .addAction(new Notification.Action.Builder(null, "锁屏", lock).build()).build();
     }
 
     private void pollSession() {

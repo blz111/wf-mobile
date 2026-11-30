@@ -9,7 +9,7 @@ interface ISurvivalSession {
     boolean hasFrame() = 2;
     int phase() = 3;
     void touch(int action, in int[] ids, in float[] xs, in float[] ys) = 4;
-    void closeGame() = 5;
+    boolean closeGame(@nullable String confirmation) = 5;
     boolean startSurvival(boolean relicEnabled, int relicLimit, String macroJson, long pauseAtSeconds) = 6;
     void stopSurvival() = 7;
     boolean saveScreenshot(in ParcelFileDescriptor output) = 8;

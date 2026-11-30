@@ -22,7 +22,9 @@ import android.os.PowerManager;
 import android.os.RemoteException;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -72,6 +74,7 @@ public final class MainActivity extends Activity {
     private ISurvivalSession session;
     private boolean visible, polling, expanded, touching, saving, hasGameFrame;
     private boolean takeoverActive, takeoverSwitching;
+    private boolean closeBusy;
     private final boolean[] feedbackBusy = new boolean[2];
     private final Boolean[] feedbackMuted = new Boolean[2];
     private int phase = VirtualGameSession.CLOSED;
@@ -395,7 +398,7 @@ public final class MainActivity extends Activity {
         authorize = Screen.button(quickPanel, "连接 Shizuku", () -> gameConnection.connect(true));
         LinearLayout gameControls = row(quickPanel);
         launch = rowButton(gameControls, "启动游戏", () -> call(ISurvivalSession::launch));
-        close = rowButton(gameControls, "关闭游戏", () -> call(ISurvivalSession::closeGame));
+        close = rowButton(gameControls, "关闭游戏", () -> closeGame(session, null));
         LinearLayout feedback = row(quickPanel);
         vibration = rowButton(feedback, "关闭震动", () -> toggleFeedback(0));
         audio = rowButton(feedback, "关闭声音", () -> toggleFeedback(1));
@@ -479,6 +482,72 @@ public final class MainActivity extends Activity {
             updateBackgroundOptions();
             quickOptions.post(() -> compact.smoothScrollTo(0, footer.getBottom()));
         }
+    }
+
+    private void closeGame(ISurvivalSession active, String confirmation) {
+        if (active == null || session != active || closeBusy) return;
+        closeBusy = true;
+        updateControls();
+        statusWorker.execute(() -> {
+            try {
+                boolean closed = active.closeGame(confirmation);
+                ui.post(() -> {
+                    if (session != active || isDestroyed()) return;
+                    closeBusy = false;
+                    if (closed) {
+                        phase = VirtualGameSession.CLOSED;
+                        showStatus("游戏已关闭");
+                    } else if (confirmation == null && visible) {
+                        showCloseConfirmation(active);
+                    } else if (confirmation != null) {
+                        showStatus("关闭游戏失败");
+                    }
+                    updateControls();
+                });
+            } catch (RemoteException error) {
+                ui.post(() -> {
+                    if (session == active) gameConnection.disconnected("Shizuku 用户服务已断开");
+                });
+            } catch (RuntimeException error) {
+                ui.post(() -> {
+                    if (session != active || isDestroyed()) return;
+                    closeBusy = false;
+                    showStatus("关闭游戏失败 · " + error.getMessage());
+                    updateControls();
+                });
+            }
+        });
+    }
+
+    private void showCloseConfirmation(ISurvivalSession active) {
+        String word = VirtualGameSession.CLOSE_CONFIRMATION;
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(24), 0, dp(24), 0);
+        EditText input = new EditText(this);
+        input.setSingleLine();
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        input.setHint("输入「" + word + "」");
+        form.addView(input, new LinearLayout.LayoutParams(-1, -2));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("关闭游戏")
+                .setMessage("当前任务正在运行，关闭游戏会结束这局。请输入「" + word + "」后点确认。")
+                .setView(form)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认", (ignored, which) -> {
+                    if (word.contentEquals(input.getText())) closeGame(active, input.getText().toString());
+                }).create();
+        dialog.setOnShowListener(ignored -> {
+            Button confirm = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            confirm.setEnabled(word.contentEquals(input.getText()));
+            input.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence text, int start, int before, int count) {
+                    confirm.setEnabled(word.contentEquals(text));
+                }
+                @Override public void afterTextChanged(Editable text) {}
+            });
+        });
+        dialog.show();
     }
 
     private void toggleTakeover() {
@@ -903,6 +972,7 @@ public final class MainActivity extends Activity {
         if (session != active) {
             takeoverActive = false;
             takeoverSwitching = false;
+            closeBusy = false;
             session = active;
             touching = hasGameFrame = false;
             phase = VirtualGameSession.CLOSED;
@@ -929,7 +999,7 @@ public final class MainActivity extends Activity {
         boolean running = phase == VirtualGameSession.RUNNING;
         authorize.setEnabled(!gameConnection.bound());
         launch.setEnabled(connected && phase == VirtualGameSession.CLOSED);
-        close.setEnabled(connected && phase != VirtualGameSession.CLOSED);
+        close.setEnabled(connected && phase != VirtualGameSession.CLOSED && !closeBusy);
         start.setEnabled(connected && (running || phase == VirtualGameSession.READY && !takeoverActive
                 && !takeoverSwitching
                 && !gameConnection.hasBackgroundTask()

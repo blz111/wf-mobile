@@ -56,6 +56,7 @@ import dev.wfassistant.mobile.GameTaskScheduler.TapResult;
 public final class VirtualGameSession extends ISurvivalSession.Stub {
     static final int SHELL_UID = 2000;
     static final int CLOSED = 0, OPENING = 1, READY = 2, RUNNING = 3;
+    static final String CLOSE_CONFIRMATION = "确认";
     static final int WIDTH = 1280, HEIGHT = 720;
     private static final int MANUAL_TOUCH_SETTLE_MS = 250;
     private static final int GAME_TASK_WATCH_MS = 1_500;
@@ -1139,11 +1140,14 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         });
     }
 
-    @Override public void closeGame() {
-        worker.execute(() -> {
+    @Override public boolean closeGame(String confirmation) {
+        return requestOnWorker(() -> {
+            if (phase == RUNNING && !CLOSE_CONFIRMATION.equals(confirmation)) return false;
+            if (phase == CLOSED) return true;
             release();
             message = "游戏已关闭";
             logEvent(message);
+            return true;
         });
     }
 
