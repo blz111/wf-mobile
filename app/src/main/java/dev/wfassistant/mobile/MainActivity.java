@@ -1,7 +1,6 @@
 package dev.wfassistant.mobile;
 
 import android.Manifest;
-import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Intent;
@@ -50,6 +49,8 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.ComponentActivity;
+
 import java.io.File;
 import java.io.IOException;
 import java.text.SimpleDateFormat;
@@ -61,11 +62,16 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
-public final class MainActivity extends Activity {
+import static dev.wfassistant.mobile.ComposeDashboard.HOME_PAGE;
+import static dev.wfassistant.mobile.ComposeDashboard.TASK_PAGE;
+
+public final class MainActivity extends ComponentActivity {
     private static final int REQUEST_NOTIFICATIONS = 1;
     private static final int TASK_TAB = 0, MACRO_TAB = 1, TAKEOVER_TAB = 2, LOG_TAB = 3;
     private static final int RELIC_SETTINGS = 0, MACRO_SETTINGS = 1, PAUSE_SETTINGS = 2;
-    private static final int INK = 0xff18312c, ACCENT = 0xff216958, PALE = 0xffe1eee8;
+    private int ink, accent, pale, surface, background, onAccent;
+    private boolean dark, changingTheme;
+    private int page = HOME_PAGE;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService statusWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService screenshotWorker = Executors.newSingleThreadExecutor();
@@ -82,16 +88,18 @@ public final class MainActivity extends Activity {
     private long lastSurvivalSeconds = SurvivalClock.UNREADABLE;
     private FrameLayout smallPreview, fullPreview;
     private ScrollView compact;
+    private LinearLayout taskPage;
+    private QuickTaskBar taskBar;
+    private ComposeDashboard dashboard;
     private TextView state, taskLog, pickingHint;
     private TextureView preview;
     private Surface previewSurface;
     private int previewWidth, previewHeight;
-    private Button authorize, launch, close, start, screenshot, lockScreen, vibration, audio, quickOptions;
-    private Button battery, notifications, takeoverButton;
+    private Button takeoverButton;
     private VirtualGamepadView gamepad;
     private final Button[] tabs = new Button[4];
     private final LinearLayout[] panels = new LinearLayout[4];
-    private LinearLayout tabContent, relicSettings, macroSettings, pauseSettings, quickPanel, footer;
+    private LinearLayout tabContent, relicSettings, macroSettings, pauseSettings;
     private TextView relicLabel, macroLabel, pauseLabel;
     private CheckBox relicTask, macroTask, pauseTask;
     private EditText relicLimit, pauseDuration;
@@ -105,7 +113,20 @@ public final class MainActivity extends Activity {
     private final Runnable nextPoll = this::poll;
 
     @Override protected void onCreate(Bundle savedState) {
+        dark = Screen.dark(this);
+        if (dark) setTheme(R.style.AssistantTheme_Dark);
         super.onCreate(savedState);
+        DashboardPalette palette = new DashboardPalette(dark);
+        ink = palette.getInk();
+        accent = palette.getAccent();
+        pale = palette.getSelected();
+        surface = palette.getSurface();
+        background = palette.getBackground();
+        onAccent = palette.getOnAccent();
+        if (savedState != null) {
+            page = savedState.getInt("page", HOME_PAGE);
+            activeTab = savedState.getInt("task_tab", TASK_TAB);
+        }
         gameConnection = AssistantApplication.connection(this);
         taskHistory = new TaskHistory(this);
         if (Build.VERSION.SDK_INT < 35) {
@@ -114,8 +135,19 @@ public final class MainActivity extends Activity {
             getWindow().setNavigationBarColor(Color.TRANSPARENT);
         }
         buildUi();
+        if (getLastCustomNonConfigurationInstance() instanceof MacroEditor.Draft draft) macroEditor.restoreDraft(draft);
         applySystemBars();
         gameConnection.attach(connectionListener);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putInt("page", page);
+        state.putInt("task_tab", activeTab);
+    }
+
+    @Override public Object onRetainCustomNonConfigurationInstance() {
+        return macroEditor.retainDraft();
     }
 
     @Override protected void onStart() {
@@ -125,7 +157,7 @@ public final class MainActivity extends Activity {
         gameConnection.connect(false);
         updatePreviewSurface();
         refreshTaskLog(null);
-        if (quickPanel.getVisibility() == View.VISIBLE) readFeedback();
+        if (taskBar.isOpen()) readFeedback();
         poll();
     }
 
@@ -137,6 +169,7 @@ public final class MainActivity extends Activity {
     @Override protected void onStop() {
         endGesture();
         visible = false;
+        taskBar.dismiss();
         updateTakeoverControls();
         if (takeoverActive) call(ISurvivalSession::releaseManualGamepad);
         updatePreviewSurface();
@@ -146,7 +179,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         if (expanded) getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(closeExpandedPreview);
-        gameConnection.detach(connectionListener);
+        gameConnection.detach(connectionListener, changingTheme || isChangingConfigurations());
         session = null;
         ui.removeCallbacksAndMessages(null);
         if (previewSurface != null) previewSurface.release();
@@ -164,7 +197,19 @@ public final class MainActivity extends Activity {
 
     private void buildUi() {
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.BLACK);
+        root.setBackgroundColor(background);
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setBackgroundColor(background);
+        root.addView(shell, new FrameLayout.LayoutParams(-1, -1));
+        shell.setOnApplyWindowInsetsListener((view, insets) -> {
+            var bars = insets.getInsets(WindowInsets.Type.systemBars()
+                    | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return insets;
+        });
+        FrameLayout pages = new FrameLayout(this);
+        shell.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
         compact = new ScrollView(this) {
             @Override protected void measureChildWithMargins(View child, int widthSpec, int widthUsed,
                                                              int heightSpec, int heightUsed) {
@@ -185,21 +230,20 @@ public final class MainActivity extends Activity {
             }
         };
         compact.setFillViewport(true);
-        compact.setBackgroundColor(Color.rgb(244, 248, 247));
-        compact.setOnApplyWindowInsetsListener((view, insets) -> {
-            var bars = insets.getInsets(WindowInsets.Type.systemBars()
-                    | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-            return insets;
-        });
+        compact.setBackgroundColor(background);
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setFocusableInTouchMode(true);
         body.setPadding(dp(16), dp(12), dp(16), dp(16));
         compact.addView(body, new ScrollView.LayoutParams(-1, -1));
-        root.addView(compact);
+        taskPage = new LinearLayout(this);
+        taskPage.setOrientation(LinearLayout.VERTICAL);
+        pages.addView(taskPage, new FrameLayout.LayoutParams(-1, -1));
+        taskPage.addView(compact, new LinearLayout.LayoutParams(-1, 0, 1));
+        taskBar = new QuickTaskBar(this, dark);
+        taskPage.addView(taskBar.getView(), new LinearLayout.LayoutParams(-1, -2));
         smallPreview = new FrameLayout(this);
-        smallPreview.setBackground(card(0xff152327, 14));
+        smallPreview.setBackground(card(0xff101117, 14));
         smallPreview.setClipToOutline(true);
         body.addView(smallPreview, new LinearLayout.LayoutParams(-1, dp(200)));
         preview = new TextureView(this);
@@ -235,8 +279,14 @@ public final class MainActivity extends Activity {
         state = Screen.text(body, "");
         showStatus("正在检查 Shizuku…");
         buildDashboard(body);
+        var displayMode = getWindowManager().getDefaultDisplay().getMode();
+        dashboard = new ComposeDashboard(this, dark, displayMode.getPhysicalWidth(), displayMode.getPhysicalHeight(),
+                VirtualGameSession.WIDTH, VirtualGameSession.HEIGHT);
+        pages.addView(dashboard.getContent(), new FrameLayout.LayoutParams(-1, -1));
+        shell.addView(dashboard.getNavigation(), new LinearLayout.LayoutParams(-1, -2));
 
         fullPreview = new FrameLayout(this);
+        fullPreview.setBackgroundColor(Color.BLACK);
         fullPreview.setVisibility(View.GONE);
         root.addView(fullPreview, new FrameLayout.LayoutParams(-1, -1));
         ImageButton closePreview = new ImageButton(this);
@@ -255,7 +305,7 @@ public final class MainActivity extends Activity {
         pickingHint.setText("点画面选取坐标");
         pickingHint.setTextColor(Color.WHITE);
         pickingHint.setPadding(dp(12), dp(8), dp(12), dp(8));
-        pickingHint.setBackground(card(0xdd152327, 10));
+        pickingHint.setBackground(card(0xdd191e31, 10));
         pickingHint.setVisibility(View.GONE);
         FrameLayout.LayoutParams hint = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         hint.topMargin = dp(8);
@@ -267,13 +317,49 @@ public final class MainActivity extends Activity {
             return insets;
         });
         setContentView(root);
+        showPage(page);
         body.requestFocus();
         updateControls();
     }
 
+    void authorizeShizuku() { gameConnection.connect(true); }
+
+    void authorizeNotifications() {
+        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
+    }
+
+    void openAppSettings() {
+        startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", getPackageName(), null)));
+    }
+
+    void openLink(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (android.content.ActivityNotFoundException error) {
+            Toast.makeText(this, "没有可打开链接的应用", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    void setDarkTheme(boolean desired) {
+        if (dark == desired) return;
+        Screen.setDark(this, desired);
+        changingTheme = true;
+        recreate();
+    }
+
+    void showPage(int selected) {
+        page = selected;
+        boolean showTasks = !expanded && page == TASK_PAGE;
+        if (!showTasks) taskBar.dismiss();
+        taskPage.setVisibility(showTasks ? View.VISIBLE : View.GONE);
+        dashboard.select(page, expanded);
+        updateTakeoverControls();
+    }
+
     private void buildDashboard(LinearLayout body) {
         LinearLayout tabBar = row(body);
-        tabBar.setBackground(card(PALE, 12));
+        tabBar.setBackground(card(pale, 12));
         tabBar.setPadding(dp(4), dp(4), dp(4), dp(4));
         String[] titles = {"一键挂机", "宏配置", "手动接管", "日志"};
         for (int i = 0; i < titles.length; i++) {
@@ -294,7 +380,7 @@ public final class MainActivity extends Activity {
         LinearLayout settings = new LinearLayout(this);
         settings.setOrientation(LinearLayout.VERTICAL);
         settings.setPadding(dp(12), dp(8), dp(12), dp(8));
-        settings.setBackground(card(Color.WHITE, 12));
+        settings.setBackground(card(surface, 12));
         LinearLayout.LayoutParams settingsSize = new LinearLayout.LayoutParams(0, -1, 7);
         settingsSize.setMarginStart(dp(8));
         taskSplit.addView(settings, settingsSize);
@@ -356,8 +442,8 @@ public final class MainActivity extends Activity {
 
         LinearLayout takeoverPanel = panels[TAKEOVER_TAB];
         takeoverButton = Screen.button(takeoverPanel, "开始接管", this::toggleTakeover);
-        takeoverButton.setTextColor(Color.WHITE);
-        takeoverButton.setBackgroundTintList(android.content.res.ColorStateList.valueOf(ACCENT));
+        takeoverButton.setTextColor(onAccent);
+        takeoverButton.setBackgroundTintList(android.content.res.ColorStateList.valueOf(accent));
         gamepad = new VirtualGamepadView(this, new VirtualGamepadView.Listener() {
             @Override public void key(int code, boolean pressed) {
                 call(service -> service.manualGamepadKey(code, pressed));
@@ -376,7 +462,7 @@ public final class MainActivity extends Activity {
         LinearLayout logPanel = panels[LOG_TAB];
         logPanel.setLayoutParams(new LinearLayout.LayoutParams(-1, -1));
         logPanel.setPadding(dp(12), dp(8), dp(12), dp(12));
-        logPanel.setBackground(card(Color.WHITE, 12));
+        logPanel.setBackground(card(surface, 12));
         LinearLayout logHeader = row(logPanel);
         logHeader.setGravity(Gravity.CENTER_VERTICAL);
         TextView logTitle = Screen.text(logHeader, "本次日志");
@@ -391,30 +477,7 @@ public final class MainActivity extends Activity {
         taskLog = Screen.text(logContent, "暂无任务日志");
         taskLog.setTextIsSelectable(true);
 
-        quickPanel = column(body);
-        quickPanel.setPadding(dp(8), dp(4), dp(8), dp(4));
-        quickPanel.setBackground(card(PALE, 12));
-        quickPanel.setVisibility(View.GONE);
-        authorize = Screen.button(quickPanel, "连接 Shizuku", () -> gameConnection.connect(true));
-        LinearLayout gameControls = row(quickPanel);
-        launch = rowButton(gameControls, "启动游戏", () -> call(ISurvivalSession::launch));
-        close = rowButton(gameControls, "关闭游戏", () -> closeGame(session, null));
-        LinearLayout feedback = row(quickPanel);
-        vibration = rowButton(feedback, "关闭震动", () -> toggleFeedback(0));
-        audio = rowButton(feedback, "关闭声音", () -> toggleFeedback(1));
-        LinearLayout displayControls = row(quickPanel);
-        screenshot = rowButton(displayControls, "截图", this::saveScreenshot);
-        lockScreen = rowButton(displayControls, "锁屏", () -> call(ISurvivalSession::lockScreen));
-        battery = Screen.button(quickPanel, "请求电池优化豁免", this::requestBatteryExemption);
-        notifications = Screen.button(quickPanel, "开启后台运行通知",
-                () -> requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS));
-        footer = row(body);
-        footer.setPadding(0, dp(8), 0, 0);
-        start = rowButton(footer, "开始任务", this::startSurvival);
-        start.setBackgroundTintList(android.content.res.ColorStateList.valueOf(ACCENT));
-        start.setTextColor(Color.WHITE);
-        quickOptions = rowButton(footer, "快捷选项", this::toggleQuickOptions);
-        showTab(TASK_TAB);
+        showTab(activeTab);
     }
 
     private CheckBox taskCheck(LinearLayout row, String title, String preference, boolean fallback, int settings) {
@@ -433,7 +496,7 @@ public final class MainActivity extends Activity {
     private TextView taskLabel(LinearLayout row, String title, Runnable click) {
         TextView label = new TextView(this);
         label.setText(title);
-        label.setTextColor(INK);
+        label.setTextColor(ink);
         label.setTextSize(14);
         label.setGravity(Gravity.CENTER_VERTICAL);
         label.setPadding(dp(4), 0, dp(4), 0);
@@ -446,9 +509,9 @@ public final class MainActivity extends Activity {
         relicSettings.setVisibility(settings == RELIC_SETTINGS ? View.VISIBLE : View.GONE);
         macroSettings.setVisibility(settings == MACRO_SETTINGS ? View.VISIBLE : View.GONE);
         pauseSettings.setVisibility(settings == PAUSE_SETTINGS ? View.VISIBLE : View.GONE);
-        relicLabel.setBackground(settings == RELIC_SETTINGS ? card(PALE, 8) : null);
-        macroLabel.setBackground(settings == MACRO_SETTINGS ? card(PALE, 8) : null);
-        pauseLabel.setBackground(settings == PAUSE_SETTINGS ? card(PALE, 8) : null);
+        relicLabel.setBackground(settings == RELIC_SETTINGS ? card(pale, 8) : null);
+        macroLabel.setBackground(settings == MACRO_SETTINGS ? card(pale, 8) : null);
+        pauseLabel.setBackground(settings == PAUSE_SETTINGS ? card(pale, 8) : null);
     }
 
     private void showTab(int tab) {
@@ -456,15 +519,12 @@ public final class MainActivity extends Activity {
         tabContent.setLayoutParams(new LinearLayout.LayoutParams(-1, tab == LOG_TAB ? 0 : -2, 1));
         for (int i = 0; i < panels.length; i++) {
             panels[i].setVisibility(i == tab ? View.VISIBLE : View.GONE);
-            tabs[i].setBackground(card(i == tab ? ACCENT : PALE, 9));
-            tabs[i].setTextColor(i == tab ? Color.WHITE : INK);
+            tabs[i].setBackground(card(i == tab ? accent : pale, 9));
+            tabs[i].setTextColor(i == tab ? onAccent : ink);
             tabs[i].setSelected(i == tab);
         }
-        footer.setVisibility(tab == TASK_TAB ? View.VISIBLE : View.GONE);
-        if (tab != TASK_TAB) {
-            quickPanel.setVisibility(View.GONE);
-            quickOptions.setText("快捷选项");
-        }
+        if (tab != TASK_TAB) taskBar.dismiss();
+        taskBar.getView().setVisibility(tab == TASK_TAB ? View.VISIBLE : View.GONE);
         updateTakeoverControls();
         if (tab == LOG_TAB) {
             compact.scrollTo(0, 0);
@@ -473,16 +533,11 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void toggleQuickOptions() {
-        boolean show = quickPanel.getVisibility() != View.VISIBLE;
-        quickPanel.setVisibility(show ? View.VISIBLE : View.GONE);
-        quickOptions.setText(show ? "收起选项" : "快捷选项");
-        if (show) {
-            readFeedback();
-            updateBackgroundOptions();
-            quickOptions.post(() -> compact.smoothScrollTo(0, footer.getBottom()));
-        }
-    }
+    void launchGame() { call(ISurvivalSession::launch); }
+
+    void lockGameScreen() { call(ISurvivalSession::lockScreen); }
+
+    void closeQuickGame() { closeGame(session, null); }
 
     private void closeGame(ISurvivalSession active, String confirmation) {
         if (active == null || session != active || closeBusy) return;
@@ -593,7 +648,7 @@ public final class MainActivity extends Activity {
         int selected = Math.max(0, Math.min(requested, names.size() - 1));
         macroPicker.setSelection(selected);
         getPreferences(MODE_PRIVATE).edit().putInt("selected_macro", selected).apply();
-        if (start != null) updateControls();
+        if (dashboard != null) updateControls();
     }
 
     private void macroDeleted(int removed) {
@@ -608,7 +663,7 @@ public final class MainActivity extends Activity {
         return background;
     }
 
-    private void startSurvival() {
+    void startSurvival() {
         if (phase == VirtualGameSession.RUNNING) {
             call(ISurvivalSession::stopSurvival);
             return;
@@ -684,8 +739,7 @@ public final class MainActivity extends Activity {
             preview.setContentDescription("Warframe 预览，轻触放大");
             smallPreview.addView(preview, new FrameLayout.LayoutParams(-1, -1));
         }
-        compact.setVisibility(show ? View.GONE : View.VISIBLE);
-        updateTakeoverControls();
+        showPage(page);
         fullPreview.setVisibility(show ? View.VISIBLE : View.GONE);
         applySystemBars();
         setRequestedOrientation(show ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -709,7 +763,7 @@ public final class MainActivity extends Activity {
         if (bars == null) return;
         int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                 | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-        bars.setSystemBarsAppearance(expanded ? 0 : light, light);
+        bars.setSystemBarsAppearance(expanded || dark ? 0 : light, light);
         if (expanded) {
             bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             bars.hide(WindowInsets.Type.systemBars());
@@ -776,7 +830,7 @@ public final class MainActivity extends Activity {
         call(service -> service.touch(MotionEvent.ACTION_CANCEL, null, null, null));
     }
 
-    private void saveScreenshot() {
+    void saveScreenshot() {
         ISurvivalSession active = session;
         if (active == null || saving) return;
         saving = true;
@@ -828,7 +882,7 @@ public final class MainActivity extends Activity {
                 String message = active.status();
                 long survivalSeconds = active.lastSurvivalSeconds();
                 boolean frameAvailable = currentPhase != VirtualGameSession.CLOSED && active.hasFrame();
-                String log = readLog ? active.taskLog() : null;
+                String log = readLog && taskHistory.read().isEmpty() ? active.taskLog() : null;
                 ui.post(() -> {
                     if (session != active || !visible) return;
                     phase = currentPhase;
@@ -841,7 +895,7 @@ public final class MainActivity extends Activity {
                         hasGameFrame = frameAvailable;
                         preview.setAlpha(frameAvailable ? 1 : 0);
                     }
-                    if (log != null) refreshTaskLog(log);
+                    if (readLog) refreshTaskLog(log);
                     updateControls();
                 });
             } catch (RemoteException error) {
@@ -873,12 +927,12 @@ public final class MainActivity extends Activity {
         return changed;
     }
 
-    private void readFeedback() {
+    void readFeedback() {
         updateFeedback(0, null);
         updateFeedback(1, null);
     }
 
-    private void toggleFeedback(int type) {
+    void toggleFeedback(int type) {
         Boolean current = feedbackMuted[type];
         updateFeedback(type, current == null ? null : !current);
     }
@@ -911,7 +965,7 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void requestBatteryExemption() {
+    void requestBatteryExemption() {
         Intent request = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                 Uri.fromParts("package", getPackageName(), null));
         try {
@@ -923,10 +977,8 @@ public final class MainActivity extends Activity {
 
     private void updateBackgroundOptions() {
         boolean exempt = getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
-        battery.setText(exempt ? "电池优化已豁免" : "请求电池优化豁免");
-        battery.setEnabled(!exempt);
-        notifications.setVisibility(checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                == PackageManager.PERMISSION_GRANTED ? View.GONE : View.VISIBLE);
+        dashboard.updatePermissions(exempt,
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED);
     }
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
@@ -940,7 +992,7 @@ public final class MainActivity extends Activity {
         if (!content.contentEquals(taskLog.getText())) taskLog.setText(content);
     }
 
-    private void showArchivedLogs() {
+    void showArchivedLogs() {
         File[] files = taskHistory.archives();
         AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle("历史日志");
         if (files.length == 0) {
@@ -950,7 +1002,21 @@ public final class MainActivity extends Activity {
         String[] names = new String[files.length];
         for (int i = 0; i < files.length; i++) names[i] = files[i].getName();
         dialog.setItems(names, (ignored, index) -> openArchivedLog(files[index]))
+                .setNeutralButton("清理历史日志", (ignored, which) -> confirmClearArchivedLogs(files))
                 .setNegativeButton("关闭", null).show();
+    }
+
+    private void confirmClearArchivedLogs(File[] files) {
+        new AlertDialog.Builder(this).setTitle("清理历史日志")
+                .setMessage("删除这 " + files.length + " 份已归档日志？删除后无法恢复。")
+                .setNegativeButton("取消", (dialog, which) -> showArchivedLogs())
+                .setOnCancelListener(dialog -> showArchivedLogs())
+                .setPositiveButton("删除", (dialog, which) -> {
+                    int failed = taskHistory.clearArchives(files);
+                    String result = failed == 0 ? "历史日志已清理" : failed + " 份历史日志未能删除";
+                    Toast.makeText(this, result, Toast.LENGTH_SHORT).show();
+                    showArchivedLogs();
+                }).show();
     }
 
     private void openArchivedLog(File file) {
@@ -984,7 +1050,7 @@ public final class MainActivity extends Activity {
             }
             if (active != null) {
                 updatePreviewSurface();
-                if (quickPanel.getVisibility() == View.VISIBLE) readFeedback();
+                if (taskBar.isOpen()) readFeedback();
                 poll();
             }
         }
@@ -997,15 +1063,17 @@ public final class MainActivity extends Activity {
         boolean connected = session != null;
         boolean hasFrame = connected && hasGameFrame;
         boolean running = phase == VirtualGameSession.RUNNING;
-        authorize.setEnabled(!gameConnection.bound());
-        launch.setEnabled(connected && phase == VirtualGameSession.CLOSED);
-        close.setEnabled(connected && phase != VirtualGameSession.CLOSED && !closeBusy);
-        start.setEnabled(connected && (running || phase == VirtualGameSession.READY && !takeoverActive
-                && !takeoverSwitching
-                && !gameConnection.hasBackgroundTask()
-                && (relicTask.isChecked() || macroTask.isChecked() || pauseTask.isChecked())));
-        start.setAlpha(start.isEnabled() ? 1 : 0.55f);
-        start.setText(running ? "停止任务" : "开始任务");
+        boolean connectedOrConnecting = gameConnection.bound();
+        dashboard.updateService(connected, connectedOrConnecting);
+        boolean canStart = connected && (running || phase == VirtualGameSession.READY && !takeoverActive
+                && !takeoverSwitching && !gameConnection.hasBackgroundTask()
+                && (relicTask.isChecked() || macroTask.isChecked() || pauseTask.isChecked()));
+        taskBar.update(running, canStart, connected, connectedOrConnecting,
+                phase != VirtualGameSession.CLOSED,
+                connected && phase == VirtualGameSession.CLOSED,
+                connected && phase != VirtualGameSession.CLOSED && !closeBusy,
+                hasFrame && !saving, feedbackLabel(0, "震动"), feedbackBusy[0],
+                feedbackLabel(1, "声音"), feedbackBusy[1]);
         relicTask.setEnabled(!running);
         macroTask.setEnabled(!running);
         relicLimit.setEnabled(!running);
@@ -1013,11 +1081,7 @@ public final class MainActivity extends Activity {
         pauseDuration.setEnabled(!running);
         pauseUnit.setEnabled(!running);
         macroPicker.setEnabled(!running && !macroEditor.macros().isEmpty());
-        screenshot.setEnabled(hasFrame && !saving);
-        lockScreen.setEnabled(connected);
         updateTakeoverControls();
-        feedbackButton(vibration, 0, "震动", connected);
-        feedbackButton(audio, 1, "声音", connected);
     }
 
     private void updateTakeoverControls() {
@@ -1026,14 +1090,13 @@ public final class MainActivity extends Activity {
         takeoverButton.setAlpha(takeoverButton.isEnabled() ? 1 : 0.55f);
         takeoverButton.setText(takeoverSwitching ? "正在切换…" : takeoverActive ? "停止接管" : "开始接管");
         gamepad.setInteractive(ready && takeoverActive && !takeoverSwitching && visible && !expanded
-                && activeTab == TAKEOVER_TAB);
+                && page == TASK_PAGE && activeTab == TAKEOVER_TAB);
     }
 
-    private void feedbackButton(Button button, int type, String name, boolean connected) {
-        button.setEnabled(connected && !feedbackBusy[type]);
-        button.setText(feedbackBusy[type] ? "正在更新" + name
+    private String feedbackLabel(int type, String name) {
+        return feedbackBusy[type] ? "正在更新" + name
                 : feedbackMuted[type] == null ? "读取" + name
-                : (feedbackMuted[type] ? "恢复" : "关闭") + name);
+                : (feedbackMuted[type] ? "恢复" : "关闭") + name;
     }
 
     private void call(SessionAction action) {

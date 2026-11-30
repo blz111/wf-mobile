@@ -1,11 +1,10 @@
 package dev.wfassistant.mobile;
 
-import android.graphics.Bitmap;
-
 import dev.wfassistant.mobile.GameTaskScheduler.Decision;
 import dev.wfassistant.mobile.GameTaskScheduler.State;
 import dev.wfassistant.mobile.GameTaskScheduler.Step;
 import dev.wfassistant.mobile.GameTaskScheduler.Tap;
+import dev.wfassistant.mobile.SurvivalRecognition.Frame;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -51,8 +50,8 @@ final class MacroTask implements GameTaskScheduler.Task {
 
     @Override public State state() { return State.NORMAL; }
 
-    @Override public Step run(State state, Bitmap frame, Tap tap) throws Exception {
-        if (state != State.NORMAL || frame == null) {
+    @Override public Step run(State state, Frame frame, Tap tap) throws Exception {
+        if (state != State.NORMAL || !frame.hasImage()) {
             pause();
             return new Step(Decision.CHECK_SOON, null);
         }

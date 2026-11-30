@@ -1,6 +1,5 @@
 package dev.wfassistant.mobile;
 
-import android.graphics.Bitmap;
 import android.graphics.Point;
 import android.os.SystemClock;
 
@@ -12,6 +11,7 @@ import dev.wfassistant.mobile.GameTaskScheduler.Step;
 import dev.wfassistant.mobile.GameTaskScheduler.Tap;
 import dev.wfassistant.mobile.GameTaskScheduler.TapResult;
 import dev.wfassistant.mobile.SurvivalRecognition.Confirmation;
+import dev.wfassistant.mobile.SurvivalRecognition.Frame;
 
 final class RelicTask implements GameTaskScheduler.Task {
     private static final int EQUIP_RETRY_MS = 1_000;
@@ -26,7 +26,6 @@ final class RelicTask implements GameTaskScheduler.Task {
         WAIT_FOR_CLOSE, WAIT_FOR_CONFIRMED_CLOSE
     }
 
-    private final SurvivalRecognition recognition = new SurvivalRecognition();
     private final int limit;
     private Stage stage = Stage.EQUIP;
     private long equipped;
@@ -43,9 +42,9 @@ final class RelicTask implements GameTaskScheduler.Task {
         nextEquipRetryAt = nextNoRelicRetryAt = confirmationDeadline = nextConfirmRetryAt = nextDismissRetryAt = 0;
     }
 
-    @Override public Step run(State state, Bitmap frame, Tap tap) throws Exception {
+    @Override public Step run(State state, Frame frame, Tap tap) throws Exception {
         if (state == State.NORMAL) return step(Decision.WAIT, "等待选核桃页面");
-        Confirmation confirmation = recognition.relicConfirmation(frame);
+        Confirmation confirmation = frame.relicConfirmation();
         return switch (stage) {
             case EQUIP -> equip(frame, confirmation, tap);
             case SUBMIT_WITHOUT_RELIC -> submitWithoutRelic(frame, confirmation, tap);
@@ -55,23 +54,23 @@ final class RelicTask implements GameTaskScheduler.Task {
         };
     }
 
-    private Step equip(Bitmap frame, Confirmation confirmation, Tap tap) throws Exception {
-        if (frame == null) return new Step(Decision.CHECK_SOON, null);
+    private Step equip(Frame frame, Confirmation confirmation, Tap tap) throws Exception {
+        if (!frame.hasImage()) return new Step(Decision.CHECK_SOON, null);
         if (confirmation != Confirmation.NONE) {
             return startDismissal(tap);
         }
-        if (!recognition.relicSelection(frame)) {
+        if (!frame.relicSelection()) {
             return step(Decision.RETURN_TO_NORMAL, "等待选核桃页面");
         }
         if (SystemClock.uptimeMillis() < nextEquipRetryAt) return new Step(Decision.CHECK_SOON, null);
         return selectOrEquip(frame, tap, false);
     }
 
-    private Step selectOrEquip(Bitmap frame, Tap tap, boolean retryEquip) throws Exception {
+    private Step selectOrEquip(Frame frame, Tap tap, boolean retryEquip) throws Exception {
         if (limitReached()) {
-            return recognition.noRelicSelected(frame) ? tapEquip(tap, retryEquip) : selectNoRelic(tap);
+            return frame.noRelicSelected() ? tapEquip(tap, retryEquip) : selectNoRelic(tap);
         }
-        if (!recognition.relicSelectionHint(frame)) return tapEquip(tap, retryEquip);
+        if (!frame.relicSelectionHint()) return tapEquip(tap, retryEquip);
         String operation = "选择首个遗物";
         TapResult result = tap.whenIdle(operation, new Point(FIRST_RELIC_X, FIRST_RELIC_Y));
         if (result != TapResult.SENT) return retryTap(result, operation);
@@ -92,11 +91,11 @@ final class RelicTask implements GameTaskScheduler.Task {
         return step(Decision.CHECK_SOON, "已点击不装备遗物 · 等待选中");
     }
 
-    private Step submitWithoutRelic(Bitmap frame, Confirmation confirmation, Tap tap) throws Exception {
-        if (frame == null) return new Step(Decision.CHECK_SOON, null);
+    private Step submitWithoutRelic(Frame frame, Confirmation confirmation, Tap tap) throws Exception {
+        if (!frame.hasImage()) return new Step(Decision.CHECK_SOON, null);
         if (confirmation != Confirmation.NONE) return handleConfirmation(confirmation, tap);
         long now = SystemClock.uptimeMillis();
-        if (recognition.relicSelection(frame)) {
+        if (frame.relicSelection()) {
             if (now < nextEquipRetryAt) return new Step(Decision.CHECK_SOON, null);
             return selectOrEquip(frame, tap, false);
         }
@@ -119,13 +118,13 @@ final class RelicTask implements GameTaskScheduler.Task {
         return step(Decision.CHECK_SOON, retry ? "确认框未出现 · 已重试点击装备" : "已点击装备以执行任务 · 等待确认框");
     }
 
-    private Step confirm(Bitmap frame, Confirmation confirmation, Tap tap) throws Exception {
+    private Step confirm(Frame frame, Confirmation confirmation, Tap tap) throws Exception {
         if (confirmation != Confirmation.NONE) return handleConfirmation(confirmation, tap);
         long now = SystemClock.uptimeMillis();
         if (now < nextEquipRetryAt) {
             return new Step(Decision.CHECK_SOON, null, (int) Math.min(INTERACTION_INTERVAL_MS, nextEquipRetryAt - now));
         }
-        if (frame != null && recognition.relicSelection(frame)) return selectOrEquip(frame, tap, true);
+        if (frame.hasImage() && frame.relicSelection()) return selectOrEquip(frame, tap, true);
         if (now < confirmationDeadline) return new Step(Decision.CHECK_SOON, null);
         stage = Stage.WAIT_FOR_CLOSE;
         return step(Decision.WAIT, "未识别到核桃确认框 · 等待页面关闭");
@@ -158,8 +157,8 @@ final class RelicTask implements GameTaskScheduler.Task {
         return tapNo(tap);
     }
 
-    private Step dismissConfirmation(Bitmap frame, Confirmation confirmation, Tap tap) throws Exception {
-        if (frame == null) return new Step(Decision.CHECK_SOON, null);
+    private Step dismissConfirmation(Frame frame, Confirmation confirmation, Tap tap) throws Exception {
+        if (!frame.hasImage()) return new Step(Decision.CHECK_SOON, null);
         if (confirmation != Confirmation.NONE) return tapNo(tap);
         stage = Stage.EQUIP;
         nextEquipRetryAt = 0;
@@ -178,12 +177,12 @@ final class RelicTask implements GameTaskScheduler.Task {
         return step(Decision.CHECK_SOON, "意外出现核桃确认框 · 已点击否，等待关闭");
     }
 
-    private Step waitForClose(Bitmap frame, Confirmation confirmation, Tap tap) throws Exception {
+    private Step waitForClose(Frame frame, Confirmation confirmation, Tap tap) throws Exception {
         boolean awaitingClose = stage == Stage.WAIT_FOR_CONFIRMED_CLOSE;
         if (confirmation != Confirmation.NONE) {
             return awaitingClose ? handleConfirmation(confirmation, tap) : startDismissal(tap);
         }
-        if (frame == null || recognition.relicSelection(frame)) {
+        if (!frame.hasImage() || frame.relicSelection()) {
             return new Step(awaitingClose ? Decision.CHECK_SOON : Decision.WAIT, null);
         }
         boolean counted = awaitingClose && !limitReached();

@@ -48,8 +48,10 @@ final class TaskHistory {
         if (!text.equals(read())) prefs.edit().putString(LOG, text).apply();
     }
 
-    void finish(String text, String reason) {
-        prefs.edit().remove(STARTED_AT).putString(LOG, text + "\n" + line(reason)).apply();
+    String finish(String text, String reason) {
+        String log = text + "\n" + line(reason);
+        prefs.edit().remove(STARTED_AT).putString(LOG, log).apply();
+        return log;
     }
 
     String read() {
@@ -57,7 +59,7 @@ final class TaskHistory {
     }
 
     File[] archives() {
-        File[] files = archiveDirectory().listFiles((dir, name) -> name.endsWith(".log"));
+        File[] files = archiveDirectory().listFiles(file -> file.isFile() && file.getName().endsWith(".log"));
         if (files == null) return new File[0];
         Arrays.sort(files, Comparator.comparing(File::getName).reversed());
         return files;
@@ -65,6 +67,19 @@ final class TaskHistory {
 
     String readArchive(File file) throws IOException {
         return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+    }
+
+    int clearArchives(File[] files) {
+        int failed = 0;
+        for (File file : files) {
+            try {
+                Files.deleteIfExists(file.toPath());
+            } catch (IOException error) {
+                failed++;
+                Log.w("WarframeSurvival", "Could not delete archived task log", error);
+            }
+        }
+        return failed;
     }
 
     private File archiveDirectory() {
@@ -108,7 +123,8 @@ final class TaskHistory {
         } catch (RuntimeException error) {
             Log.w("WarframeSurvival", "Could not read application exit history", error);
         }
-        finish(read(), reason);
+        String log = finish(read(), reason);
+        SmtpNotifications.deliver(context, SmtpNotifications.Event.INTERRUPTED, reason, log, null, null);
     }
 
     static String describeExit(int reason) {

@@ -1,25 +1,40 @@
 package dev.wfassistant.mobile;
 
 import android.content.Context;
-import android.graphics.Color;
-import android.graphics.Typeface;
+import android.content.SharedPreferences;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 final class Screen {
-    static void heading(LinearLayout parent, String text) {
-        TextView title = text(parent, text);
-        title.setTypeface(null, Typeface.BOLD);
-        title.setTextSize(27);
+    static boolean dark(Context context) {
+        return appearance(context).getBoolean("dark", false);
+    }
+
+    static void setDark(Context context, boolean dark) {
+        appearance(context).edit().putBoolean("dark", dark).apply();
+    }
+
+    private static SharedPreferences appearance(Context context) {
+        return context.getSharedPreferences("appearance", Context.MODE_PRIVATE);
+    }
+
+    static String version(Context context) {
+        try {
+            return context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
+        } catch (android.content.pm.PackageManager.NameNotFoundException error) {
+            return "未知";
+        }
     }
 
     static TextView text(LinearLayout parent, String text) {
-        TextView label = new TextView(parent.getContext());
+        Context context = parent.getContext();
+        TextView label = new TextView(context);
         label.setText(text);
         label.setTextSize(15);
-        label.setTextColor(Color.rgb(21, 35, 39));
-        label.setPadding(0, dp(parent.getContext(), 6), 0, dp(parent.getContext(), 6));
+        label.setTextColor(new DashboardPalette(dark(context)).getInk());
+        int padding = dp(context, 6);
+        label.setPadding(0, padding, 0, padding);
         parent.addView(label);
         return label;
     }

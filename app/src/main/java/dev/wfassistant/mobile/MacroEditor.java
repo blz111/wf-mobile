@@ -33,12 +33,8 @@ import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
 final class MacroEditor {
-    private static final int INK = 0xff17352e;
-    private static final int SECONDARY = 0xff506960;
-    private static final int ACCENT = 0xff216958;
-    private static final int BORDER = 0xffd9e6e0;
-    private static final int TINT = 0xffe6f2ec;
-    private static final int SURFACE = 0xfff2f7f4;
+    private final int INK, SECONDARY, ACCENT, BORDER, TINT, SURFACE, CARD;
+    private final boolean dark;
 
     interface PointPicker {
         boolean open(Consumer<Point> result);
@@ -58,6 +54,15 @@ final class MacroEditor {
 
     MacroEditor(LinearLayout panel, PointPicker pointPicker, IntConsumer onSaved, IntConsumer onDeleted) {
         context = panel.getContext();
+        dark = Screen.dark(context);
+        DashboardPalette palette = new DashboardPalette(dark);
+        INK = palette.getInk();
+        SECONDARY = palette.getMuted();
+        ACCENT = palette.getAccent();
+        BORDER = palette.getOutline();
+        TINT = palette.getSelected();
+        SURFACE = palette.getBackground();
+        CARD = palette.getSurface();
         this.pointPicker = pointPicker;
         this.onSaved = onSaved;
         this.onDeleted = onDeleted;
@@ -91,9 +96,10 @@ final class MacroEditor {
         LinearLayout editorHeader = row(editor, 0);
         TextView nameLabel = text("宏名称", 18, INK, true);
         editorHeader.addView(nameLabel, new LinearLayout.LayoutParams(0, -2, 1));
-        deleteButton = button("删除宏", 0xfffcebe8, 0xffa12f23, this::confirmDelete);
+        deleteButton = button("删除宏", dark ? 0xff4a2b27 : 0xfffcebe8,
+                dark ? 0xffffb4a6 : 0xffa12f23, this::confirmDelete);
         editorHeader.addView(deleteButton, new LinearLayout.LayoutParams(-2, dp(48)));
-        saveButton = button("保存宏", ACCENT, Color.WHITE, this::save);
+        saveButton = button("保存宏", ACCENT, palette.getOnAccent(), this::save);
         addTrailing(editorHeader, saveButton);
         name = new EditText(context);
         name.setId(View.generateViewId());
@@ -122,6 +128,20 @@ final class MacroEditor {
     }
 
     List<SkillMacro> macros() { return macros; }
+
+    record Draft(int selected, String name, List<SkillMacro.Action> actions) {}
+
+    Draft retainDraft() { return new Draft(editing, name.getText().toString(), List.copyOf(draft)); }
+
+    void restoreDraft(Draft copy) {
+        if (copy.selected() >= macros.size()) return;
+        editing = copy.selected();
+        draft.clear();
+        draft.addAll(copy.actions());
+        name.setText(copy.name());
+        showSelection();
+        renderSteps();
+    }
 
     private void selectAction() {
         SkillMacro.Kind[] kinds = {SkillMacro.Kind.TAP, SkillMacro.Kind.HOLD, SkillMacro.Kind.WAIT,
@@ -477,7 +497,7 @@ final class MacroEditor {
         LinearLayout section = column(parent);
         section.setLayoutParams(spaced(-1, -2, gap));
         section.setPadding(dp(14), dp(12), dp(14), dp(14));
-        section.setBackground(outline(Color.WHITE, 16, BORDER));
+        section.setBackground(outline(CARD, 16, BORDER));
         return section;
     }
 
@@ -525,7 +545,7 @@ final class MacroEditor {
         button.setTextSize(14);
         button.setTextColor(new ColorStateList(
                 new int[][]{new int[]{-android.R.attr.state_enabled}, new int[0]},
-                new int[]{fill == ACCENT ? 0xffbdd9d0 : SECONDARY, foreground}));
+                new int[]{fill == ACCENT ? 0xffc6cbe2 : SECONDARY, foreground}));
         button.setPadding(dp(11), 0, dp(11), 0);
         button.setMinWidth(0);
         button.setMinimumWidth(0);
@@ -536,7 +556,7 @@ final class MacroEditor {
     }
 
     private RippleDrawable ripple(int fill, int radius) {
-        return new RippleDrawable(ColorStateList.valueOf(0x24216958),
+        return new RippleDrawable(ColorStateList.valueOf(0x24414fa1),
                 outline(fill, radius, Color.TRANSPARENT), outline(Color.WHITE, radius, Color.TRANSPARENT));
     }
 

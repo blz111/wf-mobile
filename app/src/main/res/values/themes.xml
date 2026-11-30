@@ -1,0 +1,10 @@
+<resources>
+    <style name="AssistantTheme.Light" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#414FA1</item>
+        <item name="android:windowBackground">#F2F3F9</item>
+    </style>
+    <style name="AssistantTheme.Dark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#AABAFF</item>
+        <item name="android:windowBackground">#15161B</item>
+    </style>
+</resources>

@@ -1,0 +1,5 @@
+<resources>
+    <item type="id" name="dashboard_content" />
+    <item type="id" name="dashboard_navigation" />
+    <item type="id" name="task_bar" />
+</resources>

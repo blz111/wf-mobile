@@ -1,10 +1,10 @@
 package dev.wfassistant.mobile;
 
-import android.graphics.Bitmap;
 import android.graphics.Point;
 
-import java.util.ArrayList;
 import java.util.List;
+
+import dev.wfassistant.mobile.SurvivalRecognition.Frame;
 
 final class GameTaskScheduler {
     static final int MONITOR_INTERVAL_MS = 5_000;
@@ -13,7 +13,7 @@ final class GameTaskScheduler {
     private static final int RELIC_WINDOW_SECONDS = 5;
 
     enum State { NORMAL, SELECTING_RELIC }
-    enum Decision { WAIT, CHECK_SOON, WAIT_FOR_RELEASE, RETURN_TO_NORMAL, FINISHED }
+    enum Decision { WAIT, CHECK_SOON, WAIT_FOR_RELEASE, RETURN_TO_NORMAL }
     enum TapResult { SENT, MANUAL_TOUCH_ACTIVE, REJECTED }
 
     record Step(Decision decision, String status, int delayMs) {
@@ -21,7 +21,7 @@ final class GameTaskScheduler {
             this(decision, status, INTERACTION_INTERVAL_MS);
         }
     }
-    record Tick(String status, int delayMs, boolean finished) {}
+    record Tick(String status, int delayMs) {}
 
     @FunctionalInterface
     interface Tap {
@@ -30,7 +30,7 @@ final class GameTaskScheduler {
 
     interface Task {
         State state();
-        Step run(State state, Bitmap frame, Tap tap) throws Exception;
+        Step run(State state, Frame frame, Tap tap) throws Exception;
         String progress();
         default void pause() throws Exception {}
         default void resumeAfterTakeover() {}
@@ -38,7 +38,6 @@ final class GameTaskScheduler {
 
     private final List<Task> tasks;
     private final boolean relicEnabled;
-    private final SurvivalRecognition recognition = new SurvivalRecognition();
     private State state = State.NORMAL;
     private Task screenOwner;
     private boolean waitingForRelease;
@@ -46,8 +45,8 @@ final class GameTaskScheduler {
     private long detectedRelicMilestone;
 
     GameTaskScheduler(List<Task> selectedTasks) {
-        tasks = new ArrayList<>(selectedTasks);
-        relicEnabled = selectedTasks.stream().anyMatch(task -> task.state() == State.SELECTING_RELIC);
+        tasks = List.copyOf(selectedTasks);
+        relicEnabled = tasks.stream().anyMatch(task -> task.state() == State.SELECTING_RELIC);
     }
 
     boolean waitingForRelease() {
@@ -56,18 +55,14 @@ final class GameTaskScheduler {
 
     State state() { return state; }
 
-    boolean isRelicScreen(Bitmap frame) {
-        return frame != null && (recognition.relicSelection(frame)
-                || recognition.relicConfirmation(frame) != SurvivalRecognition.Confirmation.NONE);
-    }
-
-    Tick runFrame(Bitmap frame, boolean relicScreen, long survivalSeconds, Tap tap) throws Exception {
+    Tick runFrame(Frame frame, long survivalSeconds, Tap tap) throws Exception {
+        boolean relicScreen = frame.isRelicScreen();
         waitingForRelease = false;
         if (relicEnabled) {
             if (survivalSeconds >= 0) candidateRelicMilestone = relicMilestone(survivalSeconds);
             if (relicScreen && candidateRelicMilestone > 0) detectedRelicMilestone = candidateRelicMilestone;
         }
-        if (screenOwner == null && frame != null) {
+        if (screenOwner == null && frame.hasImage()) {
             state = relicScreen ? State.SELECTING_RELIC : State.NORMAL;
             if (state != State.NORMAL) pauseNormalTasks();
             for (Task task : tasks) {
@@ -82,7 +77,7 @@ final class GameTaskScheduler {
         boolean waitingForUnmanagedRelicScreen = state == State.SELECTING_RELIC && screenOwner == null;
         int delay = searchingForRelic || waitingForUnmanagedRelicScreen ? INTERACTION_INTERVAL_MS : MONITOR_INTERVAL_MS;
         List<Task> scheduled = screenOwner != null ? List.of(screenOwner)
-                : state == State.NORMAL ? List.copyOf(tasks) : List.of();
+                : state == State.NORMAL ? tasks : List.of();
         for (Task task : scheduled) {
             Step step = task.run(state, frame, tap);
             if (step.status() != null) status = status == null ? step.status() : status + " · " + step.status();
@@ -96,17 +91,10 @@ final class GameTaskScheduler {
                     state = State.NORMAL;
                     screenOwner = null;
                 }
-                case FINISHED -> {
-                    tasks.remove(task);
-                    if (screenOwner == task) {
-                        state = State.NORMAL;
-                        screenOwner = null;
-                    }
-                }
                 case WAIT -> {}
             }
         }
-        return new Tick(status, delay, tasks.isEmpty());
+        return new Tick(status, delay);
     }
 
     private static long relicMilestone(long survivalSeconds) {

@@ -19,7 +19,7 @@ final class GameConnection implements ServiceConnection {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable timeout = () -> {
         if (session() == null && bound()) {
-            unbind();
+            unbind(true);
             notifyListener("连接 Shizuku 用户服务超时");
         }
     };
@@ -30,7 +30,7 @@ final class GameConnection implements ServiceConnection {
 
     GameConnection(Context context) {
         args = new Shizuku.UserServiceArgs(new ComponentName(context, VirtualGameSession.class))
-                .processNameSuffix("survival_session").daemon(false).version(35);
+                .processNameSuffix("survival_session").daemon(false).version(36);
         Shizuku.addBinderReceivedListenerSticky(() -> main.post(() -> {
             if (listener != null || backgroundTask) connect(false);
         }));
@@ -54,10 +54,11 @@ final class GameConnection implements ServiceConnection {
         connect(false);
     }
 
-    void detach(Listener listener) {
+    void detach(Listener listener, boolean recreating) {
         if (this.listener == listener) {
             this.listener = null;
-            unbindIfUnused();
+            if (recreating) main.postDelayed(this::unbindIfUnused, 5_000);
+            else unbindIfUnused();
         }
     }
 
@@ -114,27 +115,18 @@ final class GameConnection implements ServiceConnection {
 
     void disconnected(String message) {
         // Remove this process's client registration even if the Shizuku Binder has died.
-        if (bound) {
-            try {
-                Shizuku.unbindUserService(args, this, false);
-            } catch (RuntimeException ignored) {
-                // The connection can disappear during teardown.
-            }
-        }
-        main.removeCallbacks(timeout);
-        session = null;
-        bound = false;
+        unbind(false);
         notifyListener(message);
     }
 
     private void unbindIfUnused() {
-        if (listener == null && !backgroundTask) unbind();
+        if (listener == null && !backgroundTask) unbind(true);
     }
 
-    private void unbind() {
+    private void unbind(boolean removeService) {
         if (bound) {
             try {
-                Shizuku.unbindUserService(args, this, Shizuku.pingBinder());
+                Shizuku.unbindUserService(args, this, removeService && Shizuku.pingBinder());
             } catch (RuntimeException ignored) {
                 // The connection can disappear during teardown.
             }

@@ -12,14 +12,19 @@ import android.content.pm.ServiceInfo;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.os.RemoteException;
 import android.util.Log;
 import android.widget.Toast;
 
+import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+
+import dev.wfassistant.mobile.SmtpNotifications.Event;
 
 public final class BackgroundTaskService extends Service {
     private static final String START = "dev.wfassistant.mobile.START_BACKGROUND_TASK";
@@ -61,7 +66,8 @@ public final class BackgroundTaskService extends Service {
                     .putExtra("pauseAtSeconds", pauseAtSeconds));
         } catch (RuntimeException error) {
             String reason = "系统拒绝启动后台任务 · " + error.getMessage();
-            history.finish(history.read(), reason);
+            String log = history.finish(history.read(), reason);
+            SmtpNotifications.deliver(context, Event.ERROR, reason, log, null, null);
             connection.endBackgroundTask();
             Toast.makeText(context, "后台任务启动失败，详情见日志", Toast.LENGTH_LONG).show();
             Log.w("WarframeSurvival", reason, error);
@@ -108,12 +114,12 @@ public final class BackgroundTaskService extends Service {
         } catch (RuntimeException error) {
             Log.w("WarframeSurvival", "Could not protect background task", error);
             Toast.makeText(this, "无法保护后台任务，详情见日志", Toast.LENGTH_LONG).show();
-            finish("后台保护启动失败 · " + error);
+            finish("后台保护启动失败 · " + error, Event.ERROR, null);
             return START_NOT_STICKY;
         }
         session = connection.session();
         if (session == null) {
-            finish("Shizuku 用户服务未连接，任务未启动");
+            finish("Shizuku 用户服务未连接，任务未启动", Event.ERROR, null);
             return START_NOT_STICKY;
         }
 
@@ -152,7 +158,7 @@ public final class BackgroundTaskService extends Service {
         ISurvivalSession active = session;
         if (finishing || active == null) return;
         if (active != connection.session()) {
-            finish("Shizuku 连接中断，后台任务已结束");
+            finish("Shizuku 连接中断，后台任务已结束", Event.INTERRUPTED, null);
             return;
         }
         worker.execute(() -> {
@@ -168,16 +174,40 @@ public final class BackgroundTaskService extends Service {
         int phase = active.phase();
         String status = active.status();
         String log = started ? collectLog(active) : null;
+        Event event = !started ? Event.ERROR : phase == VirtualGameSession.RUNNING ? null
+                : switch (active.taskOutcome()) {
+                    case VirtualGameSession.TASK_COMPLETED -> Event.COMPLETED;
+                    case VirtualGameSession.TASK_ERROR -> Event.ERROR;
+                    default -> null;
+                };
+        byte[] screenshot = event == Event.COMPLETED && SmtpNotifications.wantsScreenshot(this)
+                ? completionScreenshot(active) : null;
         main.post(() -> {
             if (finishing) return;
             if (log != null) sessionLog = log;
-            if (!started) finish("任务未启动 · " + status);
-            else if (phase != VirtualGameSession.RUNNING) finish("后台任务结束 · " + status);
+            if (!started) finish("任务未启动 · " + status, event, null);
+            else if (phase != VirtualGameSession.RUNNING) finish("后台任务结束 · " + status, event, screenshot);
             else {
                 history.update(logText());
                 main.postDelayed(poll, 1_000);
             }
         });
+    }
+
+    private byte[] completionScreenshot(ISurvivalSession active) {
+        File file = null;
+        try {
+            file = File.createTempFile("smtp-screen-", ".png", getCacheDir());
+            try (ParcelFileDescriptor output = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_WRITE_ONLY)) {
+                if (!active.saveScreenshot(output)) return null;
+            }
+            return Files.readAllBytes(file.toPath());
+        } catch (IOException | RemoteException | RuntimeException error) {
+            Log.w("WarframeSMTP", "Completion screenshot unavailable", error);
+            return null;
+        } finally {
+            if (file != null && !file.delete()) Log.w("WarframeSMTP", "Could not remove temporary screenshot");
+        }
     }
 
     private String collectLog(ISurvivalSession active) throws RemoteException {
@@ -199,31 +229,36 @@ public final class BackgroundTaskService extends Service {
         try {
             active.stopSurvival();
         } catch (RemoteException | RuntimeException error) {
-            connectionLost(error);
+            Log.w("WarframeSurvival", "Could not stop session during background service teardown", error);
         }
     }
 
     private void connectionLost(Exception error) {
         Log.w("WarframeSurvival", "Background task lost its Shizuku connection", error);
-        main.post(() -> finish("Shizuku 用户服务通信失败 · " + error.getClass().getSimpleName()));
+        main.post(() -> finish("Shizuku 用户服务通信失败 · " + error.getClass().getSimpleName(),
+                Event.INTERRUPTED, null));
     }
 
     private String logText() {
         return sessionLog.isEmpty() ? header : header + "\n" + sessionLog;
     }
 
-    private void finish(String reason) {
+    private void finish(String reason, Event event, byte[] screenshot) {
         if (finishing) return;
+        finishLogAndNotify(reason, event, screenshot, foreground ? () -> main.post(this::stopSelf) : null);
+        if (!foreground) stopSelf();
+    }
+
+    private void finishLogAndNotify(String reason, Event event, byte[] screenshot, Runnable done) {
         finishing = true;
-        if (header != null) history.finish(logText(), reason);
-        stopSelf();
+        String log = header == null ? null : history.finish(logText(), reason);
+        SmtpNotifications.deliver(this, event, reason, log, screenshot, done);
     }
 
     @Override public void onDestroy() {
         main.removeCallbacksAndMessages(null);
         if (!finishing && header != null) {
-            finishing = true;
-            history.finish(logText(), "后台服务被停止");
+            finishLogAndNotify("后台服务被停止", Event.INTERRUPTED, null, null);
             ISurvivalSession active = session;
             if (active != null) worker.execute(() -> stopSession(active));
         }

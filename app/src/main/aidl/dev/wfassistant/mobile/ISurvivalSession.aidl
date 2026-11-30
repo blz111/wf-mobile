@@ -28,5 +28,6 @@ interface ISurvivalSession {
     void manualGamepadStick(boolean right, float x, float y) = 20;
     void releaseManualGamepad() = 21;
     long lastSurvivalSeconds() = 22;
+    int taskOutcome() = 23;
     void destroy() = 16777114;
 }

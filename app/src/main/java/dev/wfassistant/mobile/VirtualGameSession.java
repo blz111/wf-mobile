@@ -56,6 +56,7 @@ import dev.wfassistant.mobile.GameTaskScheduler.TapResult;
 public final class VirtualGameSession extends ISurvivalSession.Stub {
     static final int SHELL_UID = 2000;
     static final int CLOSED = 0, OPENING = 1, READY = 2, RUNNING = 3;
+    static final int TASK_STOPPED = 0, TASK_COMPLETED = 1, TASK_ERROR = 2;
     static final String CLOSE_CONFIRMATION = "确认";
     static final int WIDTH = 1280, HEIGHT = 720;
     private static final int MANUAL_TOUCH_SETTLE_MS = 250;
@@ -85,6 +86,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private long logSequence;
     private volatile String message = "Shizuku 已连接";
     private volatile int phase = CLOSED;
+    private volatile int taskOutcome = TASK_STOPPED;
     private volatile long lastSurvivalSeconds = SurvivalClock.UNREADABLE;
     private volatile boolean manualTakeover;
     private final ControllerInput manualController = new ControllerInput();
@@ -135,6 +137,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     @Override public String status() { return message; }
     @Override public long lastSurvivalSeconds() { return lastSurvivalSeconds; }
     @Override public int phase() { return phase; }
+    @Override public int taskOutcome() { return taskOutcome; }
     @Override public boolean manualTakeover() { return manualTakeover; }
 
     @Override public synchronized String taskLog() { return String.join("\n", log); }
@@ -514,6 +517,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                 lastSurvivalSeconds = SurvivalClock.UNREADABLE;
                 timedPause = pauseAtSeconds == 0 ? null : new TimedPause(pauseAtSeconds);
                 taskScheduler = new GameTaskScheduler(tasks);
+                taskOutcome = TASK_STOPPED;
                 phase = RUNNING;
                 List<String> progress = new ArrayList<>();
                 for (GameTaskScheduler.Task task : tasks) progress.add(task.progress());
@@ -744,26 +748,22 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             }
             checkTarget();
             screenshot = copyFrame();
-            boolean relicScreen = scheduler.isRelicScreen(screenshot);
-            long clock = scheduler.state() == GameTaskScheduler.State.NORMAL && !relicScreen
+            SurvivalRecognition.Frame frame = new SurvivalRecognition.Frame(screenshot);
+            long clock = scheduler.state() == GameTaskScheduler.State.NORMAL && !frame.isRelicScreen()
                     ? readSurvivalClock(screenshot) : SurvivalClock.UNREADABLE;
             if (timedPause != null && timedPause.reached(clock, SystemClock.elapsedRealtime())
                     && sendTimedPause(scheduler, clock)) {
-                beginTaskStop("定时暂停 · 生存 " + clock / 60 + " 分 " + clock % 60 + " 秒 · 已发送 START");
+                beginTaskStop("定时暂停 · 生存 " + clock / 60 + " 分 " + clock % 60 + " 秒 · 已发送 START",
+                        TASK_COMPLETED);
                 return;
             }
             GameTaskScheduler.State previous = scheduler.state();
-            GameTaskScheduler.Tick tick = scheduler.runFrame(screenshot, relicScreen, clock, this::tapWhenIdle);
+            GameTaskScheduler.Tick tick = scheduler.runFrame(frame, clock, this::tapWhenIdle);
             if (previous != scheduler.state()) logEvent(scheduler.state() == GameTaskScheduler.State.NORMAL
                     ? "返回普通状态" : "识别到选核桃页面");
             if (tick.status() != null && !tick.status().equals(message)) {
                 message = tick.status();
                 if (!message.startsWith("等待选核桃页面") && !message.startsWith("普通状态")) logEvent(message);
-            }
-            if (tick.finished() && timedPause == null) {
-                taskScheduler = null;
-                phase = READY;
-                return;
             }
             pending = worker.schedule(this::scan, tick.delayMs(), TimeUnit.MILLISECONDS);
         } catch (Exception error) {
@@ -776,13 +776,13 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private boolean sendTimedPause(GameTaskScheduler scheduler, long clock) throws Exception {
         scheduler.pauseNormalTasks();
         releaseTouches();
-        if (!confirmSurvivalFrame(scheduler, clock)) return false;
+        if (!confirmSurvivalFrame(clock)) return false;
         logEvent("定时暂停 · 已释放输入，轻推左摇杆");
         try {
             pauseController.moveStick(SkillMacro.Stick.LEFT, new StickPosition(0, -0.65f));
             SystemClock.sleep(120);
             pauseController.moveStick(SkillMacro.Stick.LEFT, StickPosition.CENTER);
-            if (!confirmSurvivalFrame(scheduler, clock)) return false;
+            if (!confirmSurvivalFrame(clock)) return false;
             pauseController.pressKey(KeyEvent.KEYCODE_BUTTON_START);
             SystemClock.sleep(65);
             return true;
@@ -791,12 +791,12 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         }
     }
 
-    private boolean confirmSurvivalFrame(GameTaskScheduler scheduler, long lastClock) throws Exception {
+    private boolean confirmSurvivalFrame(long lastClock) throws Exception {
         checkTarget();
         Bitmap frame = copyFrame();
         if (frame == null) return false;
         try {
-            if (scheduler.isRelicScreen(frame)) return false;
+            if (new SurvivalRecognition.Frame(frame).isRelicScreen()) return false;
             long clock = readSurvivalClock(frame);
             return clock >= lastClock && clock <= lastClock + 1;
         } finally {
@@ -813,7 +813,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private void failTasks(Exception error) {
         report(error);
         if (phase == RUNNING) {
-            beginTaskStop(message);
+            beginTaskStop(message, TASK_ERROR);
             cancelTouches();
         }
     }
@@ -1085,23 +1085,23 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     @Override public void stopSurvival() {
         worker.execute(() -> {
             if (taskScheduler == null) return;
-            beginTaskStop(taskScheduler.stopMessage());
+            beginTaskStop(taskScheduler.stopMessage(), TASK_STOPPED);
         });
     }
 
-    private void beginTaskStop(String result) {
+    private void beginTaskStop(String result, int outcome) {
         cancelPending();
         timedPause = null;
         detachTasks();
-        completeTaskStop(result, INPUT_RELEASE_RETRIES);
+        completeTaskStop(result, outcome, INPUT_RELEASE_RETRIES);
     }
 
-    private void completeTaskStop(String result, int retries) {
+    private void completeTaskStop(String result, int outcome, int retries) {
         pending = null;
         Exception failure = tryReleaseTaskInputs();
         if (failure != null && retries > 0) {
             message = "正在停止任务 · 释放输入";
-            pending = worker.schedule(() -> completeTaskStop(result, retries - 1),
+            pending = worker.schedule(() -> completeTaskStop(result, outcome, retries - 1),
                     INPUT_RELEASE_RETRY_MS, TimeUnit.MILLISECONDS);
             return;
         }
@@ -1114,6 +1114,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         }
         if (!status.equals(message)) logEvent(status);
         message = status;
+        taskOutcome = failure == null ? outcome : TASK_ERROR;
         phase = READY;
     }
 

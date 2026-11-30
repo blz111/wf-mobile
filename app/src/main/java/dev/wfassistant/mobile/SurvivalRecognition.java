@@ -26,25 +26,39 @@ final class SurvivalRecognition {
     private static final Anchor NO_RELIC_SELECTED = new Anchor(155, 132, 23, 21, false,
             "AAAA/v8f/P8P/P8H/P8D/P8B/P8A/H8A/D8A/B8A/A8A/AcA/AMA/AEA/AAAfAAAPAAAHAAADAAABAAAAA==");
 
-    boolean relicSelection(Bitmap screenshot) {
-        // 手柄模式的提示图标会把按钮文字向右推约 12 像素。
-        return EQUIP.matches(screenshot, 16, 2, 0.75);
-    }
+    static final class Frame {
+        private final Bitmap screenshot;
+        private Boolean selection;
+        private Confirmation confirmation;
 
-    boolean relicSelectionHint(Bitmap screenshot) {
-        return SELECT_RELIC_HINT.matches(screenshot, 3, 2, 0.75);
-    }
+        Frame(Bitmap screenshot) { this.screenshot = screenshot; }
 
-    boolean noRelicSelected(Bitmap screenshot) {
-        return NO_RELIC_SELECTED.matches(screenshot, 2, 2, 0.78);
-    }
+        boolean hasImage() { return screenshot != null; }
 
-    Confirmation relicConfirmation(Bitmap screenshot) {
-        if (screenshot == null || !YES.matches(screenshot, 2, 2, 0.78)
-                || !NO.matches(screenshot, 2, 2, 0.78)) return Confirmation.NONE;
-        if (NO_RELIC_PROMPT.matches(screenshot, 8, 4, 0.78)) return Confirmation.WITHOUT_RELIC;
-        if (PROMPT.matches(screenshot, 56, 5, 0.75)) return Confirmation.EQUIP;
-        return Confirmation.NONE;
+        boolean isRelicScreen() { return relicSelection() || relicConfirmation() != Confirmation.NONE; }
+
+        boolean relicSelection() {
+            // 手柄模式的提示图标会把按钮文字向右推约 12 像素。
+            if (selection == null) selection = hasImage() && EQUIP.matches(screenshot, 16, 2, 0.75);
+            return selection;
+        }
+
+        boolean relicSelectionHint() { return SELECT_RELIC_HINT.matches(screenshot, 3, 2, 0.75); }
+
+        boolean noRelicSelected() { return NO_RELIC_SELECTED.matches(screenshot, 2, 2, 0.78); }
+
+        Confirmation relicConfirmation() {
+            if (confirmation == null) confirmation = detectConfirmation();
+            return confirmation;
+        }
+
+        private Confirmation detectConfirmation() {
+            if (!hasImage() || !YES.matches(screenshot, 2, 2, 0.78)
+                    || !NO.matches(screenshot, 2, 2, 0.78)) return Confirmation.NONE;
+            if (NO_RELIC_PROMPT.matches(screenshot, 8, 4, 0.78)) return Confirmation.WITHOUT_RELIC;
+            if (PROMPT.matches(screenshot, 56, 5, 0.75)) return Confirmation.EQUIP;
+            return Confirmation.NONE;
+        }
     }
 
     private record Anchor(int x, int y, int width, int height, boolean white, BitSet mask) {
