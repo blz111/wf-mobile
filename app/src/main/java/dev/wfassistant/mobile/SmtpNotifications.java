@@ -105,7 +105,8 @@ final class SmtpNotifications {
                 .putBoolean("screenshot", config.screenshot()).apply();
     }
 
-    static void send(Config config, String title, String content, String log, byte[] screenshot) throws Exception {
+    static void send(Context context, Config config, String title, String content, String log, byte[] screenshot)
+            throws Exception {
         config.validate();
         Properties properties = new Properties();
         properties.setProperty("mail.smtp.host", config.host());
@@ -122,7 +123,7 @@ final class SmtpNotifications {
         MimeMessage message = new MimeMessage(session);
         message.setFrom(new InternetAddress(config.from(), true));
         message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(config.to(), true));
-        message.setSubject("Warframe 生存助手 · " + title, "UTF-8");
+        message.setSubject(context.getString(R.string.app_name) + " · " + title, "UTF-8");
         message.setSentDate(new Date());
         if (log == null && screenshot == null) {
             message.setText(content, "UTF-8");
@@ -154,7 +155,7 @@ final class SmtpNotifications {
             try {
                 Config config = read(app);
                 if (config.accepts(event)) {
-                    send(config, event.title, summary, config.logs() ? log : null,
+                    send(app, config, event.title, summary, config.logs() ? log : null,
                             config.screenshot() && event == Event.COMPLETED ? screenshot : null);
                 }
             } catch (Exception error) {

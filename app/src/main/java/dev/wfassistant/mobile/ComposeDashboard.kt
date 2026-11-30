@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -140,7 +141,7 @@ internal class ComposeDashboard(
     @Composable
     private fun Home() {
         var permissionsExpanded by remember { mutableStateOf(false) }
-        DashboardScreen("Warframe 生存助手") {
+        DashboardScreen(stringResource(R.string.app_name)) {
             DashboardCard {
                 Column(Modifier.padding(vertical = 10.dp)) {
                     Info("屏幕分辨率", physical)
@@ -212,7 +213,7 @@ internal class ComposeDashboard(
             }
             SectionLabel("关于")
             DashboardCard {
-                SettingItem("Warframe 生存助手", "v" + Screen.version(activity))
+                SettingItem(stringResource(R.string.app_name), "v" + Screen.version(activity))
                 DashboardDivider()
                 SettingItem("GitHub 项目", external = true) { activity.openLink("https://github.com/blz111/wf-mobile") }
                 SettingItem("反馈问题", external = true) { activity.openLink("https://github.com/blz111/wf-mobile/issues") }

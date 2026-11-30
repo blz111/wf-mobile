@@ -148,7 +148,7 @@ public final class BackgroundTaskService extends Service {
         PendingIntent lock = PendingIntent.getService(this, 0,
                 new Intent(this, BackgroundTaskService.class).setAction(LOCK_SCREEN), PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(R.drawable.ic_task_notification).setContentTitle("Warframe 生存任务")
+                .setSmallIcon(R.drawable.ic_task_notification).setContentTitle(getString(R.string.app_name))
                 .setContentText("后台运行中 · 可以锁屏").setOngoing(true).setOnlyAlertOnce(true)
                 .setContentIntent(open).setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
                 .addAction(new Notification.Action.Builder(null, "锁屏", lock).build()).build();

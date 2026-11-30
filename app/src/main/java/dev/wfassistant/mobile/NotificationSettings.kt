@@ -64,7 +64,7 @@ internal fun NotificationSettings(activity: MainActivity, close: () -> Unit) {
         testing = true
         SmtpNotifications.WORKER.execute {
             val result = runCatching {
-                SmtpNotifications.send(candidate, "测试通知", "SMTP 配置可正常发送邮件。", null, null)
+                SmtpNotifications.send(activity.applicationContext, candidate, "测试通知", "SMTP 配置可正常发送邮件。", null, null)
             }
             activity.runOnUiThread {
                 if (!activity.isDestroyed) {
