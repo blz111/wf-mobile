@@ -164,6 +164,18 @@ final class SurvivalClock {
         return best >= 0.80 && best - second >= 0.05 ? result : -1;
     }
 
+    static double scoreDigitCell(int digit, boolean[] frame, int stride, int x, int y) {
+        double best = 0;
+        for (Shape shape : DIGITS[digit]) {
+            for (int width = 7; width <= 9; width++) {
+                for (int offset = 0; offset <= 10 - width; offset++) {
+                    best = Math.max(best, shape.score(frame, stride, x + offset, y, width, 13));
+                }
+            }
+        }
+        return best;
+    }
+
     private record Shape(int width, int height, BitSet mask, int area) {
         Shape(int width, int height, String encoded) {
             this(width, height, BitSet.valueOf(Base64.decode(encoded, Base64.DEFAULT)));
@@ -174,9 +186,13 @@ final class SurvivalClock {
         }
 
         double score(boolean[] frame, int x, int y, int observedWidth, int observedHeight) {
+            return score(frame, WIDTH, x, y, observedWidth, observedHeight);
+        }
+
+        double score(boolean[] frame, int stride, int x, int y, int observedWidth, int observedHeight) {
             int shared = 0, observed = 0;
             for (int row = 0; row < height; row++) {
-                int offset = (y + (row * observedHeight + observedHeight / 2) / height) * WIDTH + x;
+                int offset = (y + (row * observedHeight + observedHeight / 2) / height) * stride + x;
                 for (int col = 0; col < width; col++) {
                     if (!frame[offset + (col * observedWidth + observedWidth / 2) / width]) continue;
                     observed++;

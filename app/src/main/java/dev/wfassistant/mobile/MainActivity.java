@@ -68,7 +68,7 @@ import static dev.wfassistant.mobile.ComposeDashboard.TASK_PAGE;
 public final class MainActivity extends ComponentActivity {
     private static final int REQUEST_NOTIFICATIONS = 1;
     private static final int TASK_TAB = 0, MACRO_TAB = 1, TAKEOVER_TAB = 2, LOG_TAB = 3;
-    private static final int RELIC_SETTINGS = 0, MACRO_SETTINGS = 1, PAUSE_SETTINGS = 2;
+    private static final int RELIC_SETTINGS = 0, MACRO_SETTINGS = 1, PAUSE_SETTINGS = 2, OXYGEN_SETTINGS = 3;
     private int ink, accent, pale, surface, background, onAccent;
     private boolean dark, changingTheme;
     private int page = HOME_PAGE;
@@ -86,6 +86,7 @@ public final class MainActivity extends ComponentActivity {
     private int phase = VirtualGameSession.CLOSED;
     private String statusMessage = "";
     private long lastSurvivalSeconds = SurvivalClock.UNREADABLE;
+    private int lastOxygenPercent = SurvivalAlerts.UNREADABLE;
     private FrameLayout smallPreview, fullPreview;
     private ScrollView compact;
     private LinearLayout taskPage;
@@ -99,10 +100,10 @@ public final class MainActivity extends ComponentActivity {
     private VirtualGamepadView gamepad;
     private final Button[] tabs = new Button[4];
     private final LinearLayout[] panels = new LinearLayout[4];
-    private LinearLayout tabContent, relicSettings, macroSettings, pauseSettings;
-    private TextView relicLabel, macroLabel, pauseLabel;
-    private CheckBox relicTask, macroTask, pauseTask;
-    private EditText relicLimit, pauseDuration;
+    private LinearLayout tabContent, relicSettings, macroSettings, pauseSettings, oxygenSettings;
+    private TextView relicLabel, macroLabel, pauseLabel, oxygenLabel;
+    private CheckBox relicTask, macroTask, pauseTask, oxygenTask;
+    private EditText relicLimit, pauseDuration, oxygenThreshold;
     private Spinner macroPicker, pauseUnit;
     private MacroEditor macroEditor;
     private int activeTab = TASK_TAB;
@@ -387,12 +388,15 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout relicRow = row(taskList);
         LinearLayout macroRow = row(taskList);
         LinearLayout pauseRow = row(taskList);
+        LinearLayout oxygenRow = row(taskList);
         relicTask = taskCheck(relicRow, "识别核桃", "relic_task_enabled", true, RELIC_SETTINGS);
         macroTask = taskCheck(macroRow, "技能宏", "macro_task_enabled", false, MACRO_SETTINGS);
         pauseTask = taskCheck(pauseRow, "定时暂停", "pause_task_enabled", false, PAUSE_SETTINGS);
+        oxygenTask = taskCheck(oxygenRow, "低氧保险", "oxygen_task_enabled", false, OXYGEN_SETTINGS);
         relicLabel = taskLabel(relicRow, "识别核桃", () -> selectTask(RELIC_SETTINGS));
         macroLabel = taskLabel(macroRow, "技能宏", () -> selectTask(MACRO_SETTINGS));
         pauseLabel = taskLabel(pauseRow, "定时暂停", () -> selectTask(PAUSE_SETTINGS));
+        oxygenLabel = taskLabel(oxygenRow, "低氧保险", () -> selectTask(OXYGEN_SETTINGS));
         relicSettings = column(settings);
         TextView relicLimitLabel = Screen.text(relicSettings, "开核桃数");
         relicLimit = new EditText(this);
@@ -426,6 +430,16 @@ public final class MainActivity extends ComponentActivity {
         pauseUnit.setAdapter(pauseUnits);
         pauseUnit.setSelection(getPreferences(MODE_PRIVATE).getBoolean("pause_hours", false) ? 1 : 0);
         pauseSettings.addView(pauseUnit, new LinearLayout.LayoutParams(-1, dp(42)));
+        oxygenSettings = column(settings);
+        TextView oxygenLabelText = Screen.text(oxygenSettings, "氧气低于（%）");
+        oxygenThreshold = new EditText(this);
+        oxygenThreshold.setId(View.generateViewId());
+        oxygenLabelText.setLabelFor(oxygenThreshold.getId());
+        oxygenThreshold.setSingleLine();
+        oxygenThreshold.setInputType(InputType.TYPE_CLASS_NUMBER);
+        oxygenThreshold.setText(String.valueOf(getPreferences(MODE_PRIVATE).getInt("oxygen_threshold", 30)));
+        oxygenSettings.addView(oxygenThreshold, new LinearLayout.LayoutParams(-1, -2));
+        Screen.text(oxygenSettings, "连续两次读数低于该值时暂停");
         selectTask(RELIC_SETTINGS);
 
         macroEditor = new MacroEditor(panels[MACRO_TAB], this::pickPoint, this::refreshMacroPicker, this::macroDeleted);
@@ -488,6 +502,7 @@ public final class MainActivity extends ComponentActivity {
         box.setOnCheckedChangeListener((button, checked) -> {
             getPreferences(MODE_PRIVATE).edit().putBoolean(preference, checked).apply();
             selectTask(settings);
+            if (settings == OXYGEN_SETTINGS) showStatus(statusMessage);
             updateControls();
         });
         return box;
@@ -508,6 +523,8 @@ public final class MainActivity extends ComponentActivity {
     private void selectTask(int settings) {
         relicSettings.setVisibility(settings == RELIC_SETTINGS ? View.VISIBLE : View.GONE);
         macroSettings.setVisibility(settings == MACRO_SETTINGS ? View.VISIBLE : View.GONE);
+        oxygenSettings.setVisibility(settings == OXYGEN_SETTINGS ? View.VISIBLE : View.GONE);
+        oxygenLabel.setBackground(settings == OXYGEN_SETTINGS ? card(pale, 8) : null);
         pauseSettings.setVisibility(settings == PAUSE_SETTINGS ? View.VISIBLE : View.GONE);
         relicLabel.setBackground(settings == RELIC_SETTINGS ? card(pale, 8) : null);
         macroLabel.setBackground(settings == MACRO_SETTINGS ? card(pale, 8) : null);
@@ -698,6 +715,18 @@ public final class MainActivity extends ComponentActivity {
                 return;
             }
         }
+        int pauseBelowOxygen = 0;
+        if (oxygenTask.isChecked()) {
+            try {
+                pauseBelowOxygen = Integer.parseInt(oxygenThreshold.getText().toString().trim());
+                if (pauseBelowOxygen < 1 || pauseBelowOxygen > 100) throw new NumberFormatException();
+                getPreferences(MODE_PRIVATE).edit().putInt("oxygen_threshold", pauseBelowOxygen).apply();
+            } catch (NumberFormatException error) {
+                selectTask(OXYGEN_SETTINGS);
+                oxygenThreshold.setError("请输入 1 到 100 之间的整数");
+                return;
+            }
+        }
         String macroJson = "";
         if (macroTask.isChecked()) {
             int selected = macroPicker.getSelectedItemPosition();
@@ -716,9 +745,10 @@ public final class MainActivity extends ComponentActivity {
         }
         relicLimit.clearFocus();
         pauseDuration.clearFocus();
+        oxygenThreshold.clearFocus();
         WindowInsetsController bars = getWindow().getInsetsController();
         if (bars != null) bars.hide(WindowInsets.Type.ime());
-        BackgroundTaskService.start(this, relicEnabled, limit, macroJson, pauseAtSeconds);
+        BackgroundTaskService.start(this, relicEnabled, limit, macroJson, pauseAtSeconds, pauseBelowOxygen);
     }
 
     private void setExpanded(boolean show) {
@@ -881,6 +911,7 @@ public final class MainActivity extends ComponentActivity {
                 boolean takingOver = active.manualTakeover();
                 String message = active.status();
                 long survivalSeconds = active.lastSurvivalSeconds();
+                int oxygenPercent = active.lastOxygenPercent();
                 boolean frameAvailable = currentPhase != VirtualGameSession.CLOSED && active.hasFrame();
                 String log = readLog && taskHistory.read().isEmpty() ? active.taskLog() : null;
                 ui.post(() -> {
@@ -888,6 +919,7 @@ public final class MainActivity extends ComponentActivity {
                     phase = currentPhase;
                     takeoverActive = takingOver;
                     lastSurvivalSeconds = survivalSeconds;
+                    lastOxygenPercent = oxygenPercent;
                     if (showStatus(message) && expanded && message.startsWith("操作失败")) {
                         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
                     }
@@ -922,6 +954,9 @@ public final class MainActivity extends ComponentActivity {
         if (lastSurvivalSeconds >= 0) {
             text += String.format(Locale.ROOT, " · 生存计时 %02d:%02d",
                     lastSurvivalSeconds / 60, lastSurvivalSeconds % 60);
+        }
+        if (lastOxygenPercent >= 0 && oxygenTask != null && oxygenTask.isChecked()) {
+            text += " · 氧气 " + lastOxygenPercent + "%";
         }
         if (!text.contentEquals(state.getText())) state.setText(text);
         return changed;
@@ -1043,6 +1078,7 @@ public final class MainActivity extends ComponentActivity {
             touching = hasGameFrame = false;
             phase = VirtualGameSession.CLOSED;
             lastSurvivalSeconds = SurvivalClock.UNREADABLE;
+            lastOxygenPercent = SurvivalAlerts.UNREADABLE;
             preview.setAlpha(0);
             for (int i = 0; i < feedbackBusy.length; i++) {
                 feedbackBusy[i] = false;
@@ -1067,7 +1103,7 @@ public final class MainActivity extends ComponentActivity {
         dashboard.updateService(connected, connectedOrConnecting);
         boolean canStart = connected && (running || phase == VirtualGameSession.READY && !takeoverActive
                 && !takeoverSwitching && !gameConnection.hasBackgroundTask()
-                && (relicTask.isChecked() || macroTask.isChecked() || pauseTask.isChecked()));
+                && (relicTask.isChecked() || macroTask.isChecked() || pauseTask.isChecked() || oxygenTask.isChecked()));
         taskBar.update(running, canStart, connected, connectedOrConnecting,
                 phase != VirtualGameSession.CLOSED,
                 connected && phase == VirtualGameSession.CLOSED,
@@ -1078,6 +1114,8 @@ public final class MainActivity extends ComponentActivity {
         macroTask.setEnabled(!running);
         relicLimit.setEnabled(!running);
         pauseTask.setEnabled(!running);
+        oxygenTask.setEnabled(!running);
+        oxygenThreshold.setEnabled(!running);
         pauseDuration.setEnabled(!running);
         pauseUnit.setEnabled(!running);
         macroPicker.setEnabled(!running && !macroEditor.macros().isEmpty());

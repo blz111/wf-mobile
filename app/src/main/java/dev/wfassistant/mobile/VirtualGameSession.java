@@ -88,10 +88,12 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private volatile int phase = CLOSED;
     private volatile int taskOutcome = TASK_STOPPED;
     private volatile long lastSurvivalSeconds = SurvivalClock.UNREADABLE;
+    private volatile int lastOxygenPercent = SurvivalAlerts.UNREADABLE;
     private volatile boolean manualTakeover;
     private final ControllerInput manualController = new ControllerInput();
     private final ControllerInput pauseController = new ControllerInput();
     private final SurvivalClock survivalClock = new SurvivalClock();
+    private final SurvivalAlerts survivalAlerts = new SurvivalAlerts();
     private VirtualDisplay display;
     private VirtualGameDisplay virtualGameDisplay;
     private volatile GpuPreview renderer;
@@ -112,6 +114,9 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private GameTaskScheduler taskScheduler;
     private GameTaskScheduler releasingTasks;
     private TimedPause timedPause;
+    private int pauseBelowOxygen;
+    private int lowOxygenReadings;
+    private long nextAlertScan;
     private long lastManualTouch;
     private long gestureStart;
     private int[] activeIds;
@@ -136,6 +141,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
 
     @Override public String status() { return message; }
     @Override public long lastSurvivalSeconds() { return lastSurvivalSeconds; }
+    @Override public int lastOxygenPercent() { return lastOxygenPercent; }
     @Override public int phase() { return phase; }
     @Override public int taskOutcome() { return taskOutcome; }
     @Override public boolean manualTakeover() { return manualTakeover; }
@@ -494,7 +500,8 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         });
     }
 
-    @Override public boolean startSurvival(boolean relicEnabled, int limit, String macroJson, long pauseAtSeconds) {
+    @Override public boolean startSurvival(boolean relicEnabled, int limit, String macroJson, long pauseAtSeconds,
+                                           int oxygenThreshold) {
         return requestOnWorker(() -> {
             if (phase != READY || manualTakeover) return false;
             if (limit < 0) {
@@ -505,6 +512,10 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                 message = "定时暂停时长无效";
                 return false;
             }
+            if (oxygenThreshold < 0 || oxygenThreshold > 100) {
+                message = "氧气暂停阈值无效";
+                return false;
+            }
             try {
                 releaseTaskInputs();
                 List<GameTaskScheduler.Task> tasks = new ArrayList<>();
@@ -513,9 +524,13 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                     SkillMacro macro = SkillMacro.fromJson(new JSONObject(macroJson));
                     tasks.add(new MacroTask(macro, worker, new MacroInput(), this::logEvent, this::failTasks));
                 }
-                if (tasks.isEmpty() && pauseAtSeconds == 0) return false;
+                if (tasks.isEmpty() && pauseAtSeconds == 0 && oxygenThreshold == 0) return false;
                 lastSurvivalSeconds = SurvivalClock.UNREADABLE;
+                lastOxygenPercent = SurvivalAlerts.UNREADABLE;
                 timedPause = pauseAtSeconds == 0 ? null : new TimedPause(pauseAtSeconds);
+                pauseBelowOxygen = oxygenThreshold;
+                lowOxygenReadings = 0;
+                nextAlertScan = 0;
                 taskScheduler = new GameTaskScheduler(tasks);
                 taskOutcome = TASK_STOPPED;
                 phase = RUNNING;
@@ -524,6 +539,10 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                 if (timedPause != null) {
                     progress.add("定时暂停 · 游戏内 " + pauseAtSeconds / 60 + " 分钟");
                     message = "定时暂停已启用 · 等待生存计时";
+                }
+                if (pauseBelowOxygen > 0) {
+                    progress.add("低氧保险 · 低于 " + pauseBelowOxygen + "% 时暂停");
+                    if (timedPause == null) message = "低氧保险已启用 · 等待维生系统画面";
                 }
                 startTaskLog("开始任务 · " + String.join(" · ", progress));
                 pending = worker.schedule(this::scan, 0, TimeUnit.MILLISECONDS);
@@ -734,7 +753,10 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         pending = null;
         GameTaskScheduler scheduler = taskScheduler;
         if (scheduler == null || manualTakeover) return;
-        if (scheduler.waitingForRelease() && manualTouchActive()) {
+        boolean waitingForRelease = scheduler.waitingForRelease() && manualTouchActive();
+        boolean checkAlerts = scheduler.state() == GameTaskScheduler.State.NORMAL
+                && SystemClock.elapsedRealtime() >= nextAlertScan;
+        if (waitingForRelease && !checkAlerts) {
             pending = worker.schedule(this::scan, GameTaskScheduler.INTERACTION_INTERVAL_MS, TimeUnit.MILLISECONDS);
             return;
         }
@@ -749,10 +771,35 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             checkTarget();
             screenshot = copyFrame();
             SurvivalRecognition.Frame frame = new SurvivalRecognition.Frame(screenshot);
-            long clock = scheduler.state() == GameTaskScheduler.State.NORMAL && !frame.isRelicScreen()
+            boolean normal = scheduler.state() == GameTaskScheduler.State.NORMAL && !frame.isRelicScreen();
+            if (normal && checkAlerts) {
+                nextAlertScan = SystemClock.elapsedRealtime() + GameTaskScheduler.MONITOR_INTERVAL_MS;
+                if (survivalAlerts.missionFailed(screenshot)) {
+                    beginTaskStop("识别到任务失败 · 已停止任务", TASK_ERROR);
+                    cancelTouches();
+                    return;
+                }
+                if (pauseBelowOxygen > 0) {
+                    int oxygen = survivalAlerts.oxygen(screenshot);
+                    if (oxygen >= 0) lastOxygenPercent = oxygen;
+                    if (hasConfirmedLowOxygen(oxygen) && !manualTouchActive()
+                            && sendPause(scheduler, "低氧保险", this::isLowOxygen)) {
+                        beginTaskStop("低氧保险触发 · 维生系统 " + oxygen + "% · 已发送 START", TASK_ERROR);
+                        return;
+                    }
+                }
+            }
+            if (waitingForRelease) {
+                pending = worker.schedule(this::scan, GameTaskScheduler.INTERACTION_INTERVAL_MS, TimeUnit.MILLISECONDS);
+                return;
+            }
+            long clock = normal
                     ? readSurvivalClock(screenshot) : SurvivalClock.UNREADABLE;
             if (timedPause != null && timedPause.reached(clock, SystemClock.elapsedRealtime())
-                    && sendTimedPause(scheduler, clock)) {
+                    && sendPause(scheduler, "定时暂停", image -> {
+                        long updated = readSurvivalClock(image);
+                        return updated >= clock && updated <= clock + 1;
+                    })) {
                 beginTaskStop("定时暂停 · 生存 " + clock / 60 + " 分 " + clock % 60 + " 秒 · 已发送 START",
                         TASK_COMPLETED);
                 return;
@@ -765,7 +812,12 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                 message = tick.status();
                 if (!message.startsWith("等待选核桃页面") && !message.startsWith("普通状态")) logEvent(message);
             }
-            pending = worker.schedule(this::scan, tick.delayMs(), TimeUnit.MILLISECONDS);
+            long delay = tick.delayMs();
+            if (scheduler.state() == GameTaskScheduler.State.NORMAL) {
+                long untilAlert = Math.max(1, nextAlertScan - SystemClock.elapsedRealtime());
+                delay = Math.min(delay, untilAlert);
+            }
+            pending = worker.schedule(this::scan, delay, TimeUnit.MILLISECONDS);
         } catch (Exception error) {
             failTasks(error);
         } finally {
@@ -773,16 +825,32 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         }
     }
 
-    private boolean sendTimedPause(GameTaskScheduler scheduler, long clock) throws Exception {
+    private boolean isLowOxygen(Bitmap frame) {
+        int oxygen = survivalAlerts.oxygen(frame);
+        return oxygen >= 0 && oxygen < pauseBelowOxygen;
+    }
+
+    private boolean hasConfirmedLowOxygen(int oxygen) {
+        if (oxygen < 0) return false;
+        if (oxygen >= pauseBelowOxygen) {
+            lowOxygenReadings = 0;
+            return false;
+        }
+        if (lowOxygenReadings < 2) lowOxygenReadings++;
+        return lowOxygenReadings == 2;
+    }
+
+    private boolean sendPause(GameTaskScheduler scheduler, String reason,
+                              java.util.function.Predicate<Bitmap> condition) throws Exception {
         scheduler.pauseNormalTasks();
         releaseTouches();
-        if (!confirmSurvivalFrame(clock)) return false;
-        logEvent("定时暂停 · 已释放输入，轻推左摇杆");
+        if (!confirmSurvivalFrame(condition)) return false;
+        logEvent(reason + " · 已释放输入，轻推左摇杆");
         try {
             pauseController.moveStick(SkillMacro.Stick.LEFT, new StickPosition(0, -0.65f));
             SystemClock.sleep(120);
             pauseController.moveStick(SkillMacro.Stick.LEFT, StickPosition.CENTER);
-            if (!confirmSurvivalFrame(clock)) return false;
+            if (!confirmSurvivalFrame(condition)) return false;
             pauseController.pressKey(KeyEvent.KEYCODE_BUTTON_START);
             SystemClock.sleep(65);
             return true;
@@ -791,14 +859,13 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         }
     }
 
-    private boolean confirmSurvivalFrame(long lastClock) throws Exception {
+    private boolean confirmSurvivalFrame(java.util.function.Predicate<Bitmap> condition) throws Exception {
         checkTarget();
         Bitmap frame = copyFrame();
         if (frame == null) return false;
         try {
             if (new SurvivalRecognition.Frame(frame).isRelicScreen()) return false;
-            long clock = readSurvivalClock(frame);
-            return clock >= lastClock && clock <= lastClock + 1;
+            return condition.test(frame);
         } finally {
             frame.recycle();
         }
@@ -1197,6 +1264,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         cancelPending();
         timedPause = null;
         lastSurvivalSeconds = SurvivalClock.UNREADABLE;
+        lastOxygenPercent = SurvivalAlerts.UNREADABLE;
         if (powerKeepAlive != null) powerKeepAlive.cancel(false);
         powerKeepAlive = null;
         if (gameTaskWatch != null) gameTaskWatch.cancel(false);
