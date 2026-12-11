@@ -1212,6 +1212,12 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         return requestOnWorker(() -> {
             if (phase == RUNNING && !CLOSE_CONFIRMATION.equals(confirmation)) return false;
             if (phase == CLOSED) return true;
+            try {
+                command("/system/bin/am", "force-stop", "--user", gameUser, GAME);
+            } catch (Exception error) {
+                report(new IOException("关闭 Warframe 失败 · " + error.getMessage(), error));
+                return false;
+            }
             release();
             message = "游戏已关闭";
             logEvent(message);

@@ -563,16 +563,18 @@ public final class MainActivity extends ComponentActivity {
         statusWorker.execute(() -> {
             try {
                 boolean closed = active.closeGame(confirmation);
+                boolean needsConfirmation = !closed && confirmation == null && active.phase() == VirtualGameSession.RUNNING;
+                String failure = !closed && !needsConfirmation ? active.status() : null;
                 ui.post(() -> {
                     if (session != active || isDestroyed()) return;
                     closeBusy = false;
                     if (closed) {
                         phase = VirtualGameSession.CLOSED;
                         showStatus("游戏已关闭");
-                    } else if (confirmation == null && visible) {
+                    } else if (needsConfirmation && visible) {
                         showCloseConfirmation(active);
-                    } else if (confirmation != null) {
-                        showStatus("关闭游戏失败");
+                    } else if (failure != null) {
+                        showStatus(failure.startsWith("操作失败") ? failure : "关闭游戏失败");
                     }
                     updateControls();
                 });
