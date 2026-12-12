@@ -8,6 +8,7 @@ import android.opengl.EGLConfig;
 import android.opengl.EGLContext;
 import android.opengl.EGLDisplay;
 import android.opengl.EGLSurface;
+import android.opengl.EGLExt;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
 import android.os.Handler;
@@ -24,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 
 final class GpuPreview {
     private static final String TAG = "WarframePreview";
+    private static final int EGL_RECORDABLE_ANDROID = 0x3142;
     private static final String VERTEX_SHADER = """
             attribute vec2 position;
             attribute vec2 uv;
@@ -56,6 +58,8 @@ final class GpuPreview {
     private EGLContext context = EGL14.EGL_NO_CONTEXT;
     private EGLSurface scratch = EGL14.EGL_NO_SURFACE;
     private EGLSurface output = EGL14.EGL_NO_SURFACE;
+    private EGLSurface videoOutput = EGL14.EGL_NO_SURFACE;
+    private Surface encoderSurface;
     private EGLSurface currentSurface = EGL14.EGL_NO_SURFACE;
     private EGLConfig config;
     private SurfaceTexture texture;
@@ -63,6 +67,7 @@ final class GpuPreview {
     private int program, position, uv, textureMatrix;
     private int outputWidth, outputHeight;
     private long frameTimestamp, statsStart;
+    private long lastVideoFrame;
     private int received, presented;
     private boolean closed;
     private volatile boolean hasFrame;
@@ -102,6 +107,28 @@ final class GpuPreview {
         });
     }
 
+    void attachEncoder(Surface surface) throws Exception {
+        onThread(() -> {
+            if (closed) throw new IllegalStateException("预览已关闭");
+            detachEncoder();
+            videoOutput = EGL14.eglCreateWindowSurface(display, config, surface, new int[]{EGL14.EGL_NONE}, 0);
+            require(videoOutput != EGL14.EGL_NO_SURFACE, "连接桌面视频编码器");
+            encoderSurface = surface;
+            lastVideoFrame = 0;
+            current(videoOutput);
+            EGL14.eglSwapInterval(display, 0);
+            if (hasFrame) presentVideo();
+            return null;
+        });
+    }
+
+    void detachEncoder(Surface surface) throws Exception {
+        onThread(() -> {
+            if (encoderSurface == surface) detachEncoder();
+            return null;
+        });
+    }
+
     Bitmap screenshot() throws Exception {
         return onThread(() -> {
             if (!hasFrame || closed) return null;
@@ -132,6 +159,9 @@ final class GpuPreview {
             if (display != EGL14.EGL_NO_DISPLAY) {
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
                 if (output != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, output);
+                if (videoOutput != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, videoOutput);
+                encoderSurface = null;
+                videoOutput = EGL14.EGL_NO_SURFACE;
                 if (scratch != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, scratch);
                 if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context);
                 EGL14.eglReleaseThread();
@@ -169,12 +199,15 @@ final class GpuPreview {
                 EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT | EGL14.EGL_PBUFFER_BIT,
                 EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
                 EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_ALPHA_SIZE, 8, EGL14.EGL_NONE
+                EGL14.EGL_ALPHA_SIZE, 8, EGL_RECORDABLE_ANDROID, 1, EGL14.EGL_NONE
         };
         EGLConfig[] matches = new EGLConfig[1];
         int[] count = new int[1];
-        require(EGL14.eglChooseConfig(display, attributes, 0, matches, 0, 1, count, 0) && count[0] > 0,
-                "选择 EGL 配置");
+        if (!EGL14.eglChooseConfig(display, attributes, 0, matches, 0, 1, count, 0) || count[0] == 0) {
+            attributes[attributes.length - 3] = EGL14.EGL_NONE;
+            require(EGL14.eglChooseConfig(display, attributes, 0, matches, 0, 1, count, 0) && count[0] > 0,
+                    "选择 EGL 配置");
+        }
         config = matches[0];
         context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT,
                 new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
@@ -224,6 +257,14 @@ final class GpuPreview {
             hasFrame = true;
             received++;
             if (output != EGL14.EGL_NO_SURFACE) present();
+            if (videoOutput != EGL14.EGL_NO_SURFACE) {
+                try {
+                    presentVideo();
+                } catch (RuntimeException error) {
+                    Log.w(TAG, "Desktop video output failed", error);
+                    detachEncoder();
+                }
+            }
             long now = System.nanoTime();
             if (statsStart == 0) statsStart = now;
             if (now - statsStart >= 3_000_000_000L) {
@@ -247,6 +288,28 @@ final class GpuPreview {
         draw(outputWidth, outputHeight);
         require(EGL14.eglSwapBuffers(display, output), "提交预览帧");
         presented++;
+    }
+
+    private void presentVideo() {
+        long now = System.nanoTime();
+        if (now - lastVideoFrame < 15_000_000L) return;
+        current(videoOutput);
+        draw(width, height);
+        require(EGLExt.eglPresentationTimeANDROID(display, videoOutput, now), "设置桌面视频时间");
+        require(EGL14.eglSwapBuffers(display, videoOutput), "提交桌面视频帧");
+        lastVideoFrame = now;
+    }
+
+    private void detachEncoder() {
+        if (videoOutput == EGL14.EGL_NO_SURFACE) return;
+        EGLSurface detached = videoOutput;
+        videoOutput = EGL14.EGL_NO_SURFACE;
+        encoderSurface = null;
+        try {
+            current(scratch);
+        } finally {
+            EGL14.eglDestroySurface(display, detached);
+        }
     }
 
     private void detachOutput() {

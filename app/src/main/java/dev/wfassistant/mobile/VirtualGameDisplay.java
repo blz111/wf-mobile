@@ -41,6 +41,10 @@ final class VirtualGameDisplay {
 
     VirtualDisplay display() { return display; }
 
+    DesktopInput openDesktopInput(int gameUid) throws Exception {
+        return new DesktopInput(device, display.getDisplay().getDisplayId(), gameUid);
+    }
+
     static VirtualGameDisplay open(Context shellContext, VirtualDisplayConfig config,
                                    Set<ComponentName> allowed) throws Exception {
         Class<?> managerType = Class.forName(VDM);
@@ -124,7 +128,7 @@ final class VirtualGameDisplay {
         return -1;
     }
 
-    private static Object invoke(Method method, Object target, Object... args) throws Exception {
+    static Object invoke(Method method, Object target, Object... args) throws Exception {
         try {
             return method.invoke(target, args);
         } catch (InvocationTargetException error) {

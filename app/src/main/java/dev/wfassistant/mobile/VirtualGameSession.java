@@ -96,6 +96,9 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private final SurvivalAlerts survivalAlerts = new SurvivalAlerts();
     private VirtualDisplay display;
     private VirtualGameDisplay virtualGameDisplay;
+    private DesktopControl desktopControl;
+    private DesktopVideo desktopVideo;
+    private boolean desktopTakeover;
     private volatile GpuPreview renderer;
     private Surface previewSurface;
     private int previewWidth, previewHeight;
@@ -298,6 +301,25 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             logEvent("系统未授予虚拟屏始终解锁权限，已使用普通锁屏策略");
         }
         logEvent("虚拟屏已启用窗口白名单");
+        VirtualGameDisplay desktopDisplay = virtualGameDisplay;
+        try {
+            desktopControl = new DesktopControl(desktopDisplay, gameUid, enabled -> requestOnWorker(() -> {
+                if (virtualGameDisplay != desktopDisplay || desktopControl == null) return false;
+                if (enabled ? manualTakeover : !desktopTakeover) return false;
+                if (!changeManualTakeover(enabled)) return false;
+                desktopTakeover = enabled;
+                return true;
+            }));
+            desktopControl.start();
+        } catch (IOException error) {
+            Log.w("WarframeDesktop", "Could not open desktop control socket", error);
+        }
+        try {
+            desktopVideo = new DesktopVideo(renderer, shellContext.getSystemService(android.os.PowerManager.class));
+            desktopVideo.start();
+        } catch (IOException error) {
+            Log.w("WarframeDesktop", "Could not open desktop video socket", error);
+        }
         attachPreview();
         startDisplayKeepAlive(display.getDisplay());
     }
@@ -555,38 +577,40 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     }
 
     @Override public boolean setManualTakeover(boolean enabled) {
-        return requestOnWorker(() -> {
-            if (manualTakeover == enabled) return true;
-            try {
-                if (enabled) {
-                    if ((phase != READY && phase != RUNNING)
-                            || releasingTasks != null || pauseController.hasActiveInput()) return false;
-                    checkTarget();
-                    if (taskScheduler != null) {
-                        taskScheduler.pauseNormalTasks();
-                        cancelPending();
-                    }
-                    if (timedPause != null) timedPause.reached(SurvivalClock.UNREADABLE, SystemClock.elapsedRealtime());
-                    cancelTouches();
-                    manualTakeover = true;
-                    message = taskScheduler == null ? "手动接管中" : "手动接管中 · 任务已暂停";
-                } else {
-                    manualController.reset();
-                    cancelTouches();
-                    manualTakeover = false;
-                    if (taskScheduler != null) {
-                        taskScheduler.resumeAfterTakeover();
-                        pending = worker.schedule(this::scan, 0, TimeUnit.MILLISECONDS);
-                    }
-                    message = taskScheduler == null ? "手动接管已结束" : "手动接管已结束 · 恢复任务";
+        return requestOnWorker(() -> !desktopTakeover && changeManualTakeover(enabled));
+    }
+
+    private boolean changeManualTakeover(boolean enabled) {
+        if (manualTakeover == enabled) return true;
+        try {
+            if (enabled) {
+                if ((phase != READY && phase != RUNNING)
+                        || releasingTasks != null || pauseController.hasActiveInput()) return false;
+                checkTarget();
+                if (taskScheduler != null) {
+                    taskScheduler.pauseNormalTasks();
+                    cancelPending();
                 }
-                logEvent(message);
-                return true;
-            } catch (Exception error) {
-                report(error);
-                return false;
+                if (timedPause != null) timedPause.reached(SurvivalClock.UNREADABLE, SystemClock.elapsedRealtime());
+                cancelTouches();
+                manualTakeover = true;
+                message = taskScheduler == null ? "手动接管中" : "手动接管中 · 任务已暂停";
+            } else {
+                manualController.reset();
+                cancelTouches();
+                manualTakeover = false;
+                if (taskScheduler != null) {
+                    taskScheduler.resumeAfterTakeover();
+                    pending = worker.schedule(this::scan, 0, TimeUnit.MILLISECONDS);
+                }
+                message = taskScheduler == null ? "手动接管已结束" : "手动接管已结束 · 恢复任务";
             }
-        });
+            logEvent(message);
+            return true;
+        } catch (Exception error) {
+            report(error);
+            return false;
+        }
     }
 
     @Override public void manualGamepadKey(int keyCode, boolean pressed) {
@@ -615,7 +639,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
 
     private void runManualInput(ManualInput input) {
         worker.execute(() -> {
-            if (!manualTakeover) return;
+            if (!manualTakeover || desktopTakeover) return;
             try {
                 input.run();
             } catch (Exception error) {
@@ -1268,6 +1292,11 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
 
     private void release() {
         cancelPending();
+        if (desktopControl != null) desktopControl.close();
+        desktopControl = null;
+        if (desktopVideo != null) desktopVideo.close();
+        desktopVideo = null;
+        desktopTakeover = false;
         timedPause = null;
         lastSurvivalSeconds = SurvivalClock.UNREADABLE;
         lastOxygenPercent = SurvivalAlerts.UNREADABLE;

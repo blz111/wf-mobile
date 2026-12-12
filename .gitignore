@@ -29,3 +29,6 @@ signing.properties
 /screenshots/
 *.log
 *.hprof
+/desktop/__pycache__/
+/desktop/.venv/
+/desktop/runtime/
