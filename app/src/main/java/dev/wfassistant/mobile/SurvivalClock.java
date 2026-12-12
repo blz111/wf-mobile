@@ -37,6 +37,13 @@ final class SurvivalClock {
     private static final Shape TALL_COLON = new Shape(3, 10, "+gFgHw==");
     private static final Shape COLON_CORE = new Shape(2, 8, "D/A=");
 
+    private static final BinaryRows.Template TIME_LABEL = new BinaryRows.Template(TIME.width, TIME.height, TIME.mask);
+    private static final BinaryRows.Template TIME_CORE_LABEL = new BinaryRows.Template(TIME_CORE.width, TIME_CORE.height, TIME_CORE.mask);
+    private static final BinaryRows.Template SURVIVAL_LABEL = new BinaryRows.Template(SURVIVAL.width, SURVIVAL.height, SURVIVAL.mask);
+    private final BinaryRows whiteRows = new BinaryRows(WIDTH, HEIGHT);
+    private final BinaryRows whiteMidRows = new BinaryRows(WIDTH, HEIGHT);
+    private final BinaryRows whiteCoreRows = new BinaryRows(WIDTH, HEIGHT);
+    private final BinaryRows dimRows = new BinaryRows(WIDTH, HEIGHT);
     private final int[] pixels = new int[WIDTH * HEIGHT];
     private final boolean[] white = new boolean[pixels.length];
     private final boolean[] whiteMid = new boolean[pixels.length];
@@ -44,8 +51,8 @@ final class SurvivalClock {
     private final boolean[] dim = new boolean[pixels.length];
 
     long read(Bitmap frame) {
-        if (frame == null || frame.getWidth() < LEFT + WIDTH || frame.getHeight() < TOP + HEIGHT) return UNREADABLE;
-        frame.getPixels(pixels, 0, WIDTH, LEFT, TOP, WIDTH, HEIGHT);
+        if (!ScanRegions.valid(frame)) return UNREADABLE;
+        ScanRegions.read(frame, pixels, LEFT, TOP, WIDTH, HEIGHT);
         for (int i = 0; i < pixels.length; i++) {
             int r = (pixels[i] >> 16) & 255, g = (pixels[i] >> 8) & 255, b = pixels[i] & 255;
             int min = Math.min(r, Math.min(g, b));
@@ -55,19 +62,23 @@ final class SurvivalClock {
             whiteCore[i] = min >= 250;
             dim[i] = min >= 30 && min <= 90 && spread <= 19;
         }
+        whiteRows.pack(white, WIDTH);
+        whiteMidRows.pack(whiteMid, WIDTH);
+        whiteCoreRows.pack(whiteCore, WIDTH);
+        dimRows.pack(dim, WIDTH);
         for (int y = 40; y < HEIGHT - 34; y++) {
             for (int x = 9; x <= 30; x++) {
                 // Two strokes give a cheap filter before matching the complete label.
                 int start = (y + 3) * WIDTH + x;
                 if (!white[start] || !white[start + 4]) continue;
                 long seconds = UNREADABLE;
-                if (TIME.score(white, x, y, 41, 15) >= 0.78) seconds = readValue(white, x, y + 16);
+                if (TIME_LABEL.score(whiteRows, x, y) >= 0.78) seconds = readValue(white, x, y + 16);
                 if (seconds < 0 && whiteMid[start] && whiteMid[start + 4]
-                        && TIME.score(whiteMid, x, y, 41, 15) >= 0.78) {
+                        && TIME_LABEL.score(whiteMidRows, x, y) >= 0.78) {
                     seconds = readValue(whiteMid, x, y + 16);
                 }
                 if (seconds < 0 && whiteCore[start] && whiteCore[start + 4]
-                        && TIME_CORE.score(whiteCore, x, y, 41, 15) >= 0.86) {
+                        && TIME_CORE_LABEL.score(whiteCoreRows, x, y) >= 0.86) {
                     seconds = readValue(whiteCore, x, y + 16);
                 }
                 if (seconds >= 0 && hasSurvivalLabel(x + 1, y)) return seconds;
@@ -80,10 +91,10 @@ final class SurvivalClock {
         for (int y = Math.max(0, timeY - 160); y <= timeY - 45; y++) {
             for (int offset = -2; offset <= 2; offset++) {
                 int left = x + offset;
-                if (SURVIVAL.score(white, left, y, 46, 19) >= 0.76
-                        || SURVIVAL.score(whiteCore, left, y, 46, 19) >= 0.76) return true;
+                if (SURVIVAL_LABEL.score(whiteRows, left, y) >= 0.76
+                        || SURVIVAL_LABEL.score(whiteCoreRows, left, y) >= 0.76) return true;
                 // Loot popups can dim the survival title while leaving the clock fully visible.
-                if (Math.abs(timeY - y - 84) <= 4 && SURVIVAL.score(dim, left, y, 46, 19) >= 0.71) return true;
+                if (Math.abs(timeY - y - 84) <= 4 && SURVIVAL_LABEL.score(dimRows, left, y) >= 0.71) return true;
             }
         }
         return false;

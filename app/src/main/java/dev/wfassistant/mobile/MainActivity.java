@@ -129,7 +129,7 @@ public final class MainActivity extends ComponentActivity {
             activeTab = savedState.getInt("task_tab", TASK_TAB);
         }
         gameConnection = AssistantApplication.connection(this);
-        taskHistory = new TaskHistory(this);
+        taskHistory = AssistantApplication.history(this);
         if (Build.VERSION.SDK_INT < 35) {
             getWindow().setDecorFitsSystemWindows(false);
             getWindow().setStatusBarColor(Color.TRANSPARENT);
@@ -355,6 +355,7 @@ public final class MainActivity extends ComponentActivity {
         if (!showTasks) taskBar.dismiss();
         taskPage.setVisibility(showTasks ? View.VISIBLE : View.GONE);
         dashboard.select(page, expanded);
+        if (visible && previewSurface != null) updatePreviewSurface();
         updateTakeoverControls();
     }
 
@@ -550,7 +551,10 @@ public final class MainActivity extends ComponentActivity {
         }
     }
 
-    void launchGame() { call(ISurvivalSession::launch); }
+    void launchGame() {
+        boolean nativePad = getSharedPreferences("performance", MODE_PRIVATE).getBoolean("native_pad", false);
+        call(active -> active.launch(nativePad));
+    }
 
     void lockGameScreen() { call(ISurvivalSession::lockScreen); }
 
@@ -806,7 +810,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void updatePreviewSurface() {
-        Surface target = visible ? previewSurface : null;
+        Surface target = visible && (expanded || page == TASK_PAGE) ? previewSurface : null;
         call(service -> service.setPreviewSurface(target, previewWidth, previewHeight));
     }
 
@@ -906,15 +910,16 @@ public final class MainActivity extends ComponentActivity {
         if (!visible || active == null || polling) return;
         ui.removeCallbacks(nextPoll);
         polling = true;
-        boolean readLog = activeTab == LOG_TAB;
+        boolean readLog = page == TASK_PAGE && !expanded && activeTab == LOG_TAB;
         statusWorker.execute(() -> {
             try {
-                int currentPhase = active.phase();
-                boolean takingOver = active.manualTakeover();
-                String message = active.status();
-                long survivalSeconds = active.lastSurvivalSeconds();
-                int oxygenPercent = active.lastOxygenPercent();
-                boolean frameAvailable = currentPhase != VirtualGameSession.CLOSED && active.hasFrame();
+                Bundle snapshot = active.snapshot();
+                int currentPhase = snapshot.getInt("phase");
+                boolean takingOver = snapshot.getBoolean("takeover");
+                String message = snapshot.getString("status", "");
+                long survivalSeconds = snapshot.getLong("seconds", -1);
+                int oxygenPercent = snapshot.getInt("oxygen", -1);
+                boolean frameAvailable = currentPhase != VirtualGameSession.CLOSED && snapshot.getBoolean("frame");
                 String log = readLog && taskHistory.read().isEmpty() ? active.taskLog() : null;
                 ui.post(() -> {
                     if (session != active || !visible) return;
@@ -943,7 +948,7 @@ public final class MainActivity extends ComponentActivity {
             } finally {
                 ui.post(() -> {
                     polling = false;
-                    if (visible && session != null) ui.postDelayed(nextPoll, 250);
+                    if (visible && session != null) ui.postDelayed(nextPoll, page == TASK_PAGE ? 250 : 1000);
                 });
             }
         });
@@ -1128,7 +1133,8 @@ public final class MainActivity extends ComponentActivity {
         boolean ready = session != null && (phase == VirtualGameSession.READY || phase == VirtualGameSession.RUNNING);
         takeoverButton.setEnabled(ready && !takeoverSwitching);
         takeoverButton.setAlpha(takeoverButton.isEnabled() ? 1 : 0.55f);
-        takeoverButton.setText(takeoverSwitching ? "正在切换…" : takeoverActive ? "停止接管" : "开始接管");
+        String label = takeoverSwitching ? "正在切换…" : takeoverActive ? "停止接管" : "开始接管";
+        if (!label.contentEquals(takeoverButton.getText())) takeoverButton.setText(label);
         gamepad.setInteractive(ready && takeoverActive && !takeoverSwitching && visible && !expanded
                 && page == TASK_PAGE && activeTab == TAKEOVER_TAB);
     }

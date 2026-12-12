@@ -71,6 +71,11 @@ final class GpuPreview {
     private int received, presented;
     private boolean closed;
     private volatile boolean hasFrame;
+    private ByteBuffer scanBuffer;
+    private Bitmap scanImage;
+    private volatile int inputFps, previewFps;
+    int inputFps() { return inputFps; }
+    int previewFps() { return previewFps; }
 
     GpuPreview(int width, int height) throws Exception {
         this.width = width;
@@ -126,6 +131,35 @@ final class GpuPreview {
         onThread(() -> {
             if (encoderSurface == surface) detachEncoder();
             return null;
+        });
+    }
+
+    // Only the single recognition thread borrows this image. User captures have separate ownership.
+    Bitmap scanImage() throws Exception {
+        return onThread(() -> {
+            if (!hasFrame || closed) return null;
+            current(scratch);
+            int w = ScanRegions.WIDTH, h = ScanRegions.HEIGHT;
+            if (scanBuffer == null) {
+                scanBuffer = ByteBuffer.allocateDirect(w * h * 4);
+                scanImage = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            }
+            GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
+            try {
+                for (ScanRegions.Tile tile : ScanRegions.TILES) {
+                    GLES20.glScissor(tile.u(), tile.v(), tile.width(), tile.height());
+                    GLES20.glViewport(tile.u() - tile.x(), tile.v() + tile.y() + tile.height() - height,
+                            width, height);
+                    drawTexture();
+                }
+            } finally {
+                GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+            }
+            scanBuffer.clear();
+            GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, scanBuffer);
+            require(GLES20.glGetError() == GLES20.GL_NO_ERROR, "读取识别区域");
+            scanImage.copyPixelsFromBuffer(scanBuffer);
+            return scanImage;
         });
     }
 
@@ -269,8 +303,8 @@ final class GpuPreview {
             if (statsStart == 0) statsStart = now;
             if (now - statsStart >= 3_000_000_000L) {
                 double seconds = (now - statsStart) / 1_000_000_000.0;
-                Log.i(TAG, "Virtual display " + Math.round(received / seconds)
-                        + " fps, GPU preview " + Math.round(presented / seconds) + " fps");
+                inputFps = (int) Math.round(received / seconds);
+                previewFps = (int) Math.round(presented / seconds);
                 received = presented = 0;
                 statsStart = now;
             }
@@ -336,6 +370,10 @@ final class GpuPreview {
         GLES20.glClearColor(0, 0, 0, 1);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
         GLES20.glViewport(bounds.left, height - bounds.bottom, bounds.width(), bounds.height());
+        drawTexture();
+    }
+
+    private void drawTexture() {
         GLES20.glUseProgram(program);
         GLES20.glUniformMatrix4fv(textureMatrix, 1, false, matrix, 0);
         quad.position(0);

@@ -29,33 +29,65 @@ final class TaskHistory {
 
     private final Context context;
     private final SharedPreferences prefs;
+    private final File journal;
+    private final StringBuilder live = new StringBuilder();
+    private long runId;
+    private String snapshot;
+    private boolean journalStarted;
 
     TaskHistory(Context context) {
         this.context = context;
+        journal = new File(context.getFilesDir(), "current-task.log");
         prefs = context.getSharedPreferences("background_task", Context.MODE_PRIVATE);
     }
 
-    void begin(String details) throws IOException {
+    synchronized void begin(String details) throws IOException {
         long now = System.currentTimeMillis();
         String previous = read();
         if (!previous.isEmpty()) {
             archive(previous, prefs.getLong(LOG_STARTED_AT, prefs.getLong(STARTED_AT, now)));
         }
-        prefs.edit().putLong(STARTED_AT, now).putLong(LOG_STARTED_AT, now).putString(LOG, line(details)).apply();
+        runId = now;
+        journalStarted = false;
+        live.setLength(0);
+        snapshot = line(details);
+        live.append(snapshot);
+        prefs.edit().putLong(STARTED_AT, now).putLong(LOG_STARTED_AT, now).putString(LOG, snapshot).apply();
     }
 
-    void update(String text) {
-        if (!text.equals(read())) prefs.edit().putString(LOG, text).apply();
+    synchronized long runId() { return runId; }
+
+    // Service worker only. Persist just new entries, not the complete history on every poll.
+    synchronized void append(long id, String delta) {
+        if (id == 0 || id != runId || delta.isEmpty()) return;
+        live.append(delta);
+        snapshot = null;
+        try (FileOutputStream output = new FileOutputStream(journal, journalStarted)) {
+            String data = journalStarted ? delta : id + "\n" + live;
+            output.write(data.getBytes(StandardCharsets.UTF_8));
+            journalStarted = true;
+        } catch (IOException error) {
+            journalStarted = false;
+            Log.w("WarframeSurvival", "写入增量日志失败，将重试完整写入", error);
+        }
     }
 
-    String finish(String text, String reason) {
+    synchronized String finish(String reason) {
+        return finish(read(), reason);
+    }
+
+    private synchronized String finish(String text, String reason) {
         String log = text + "\n" + line(reason);
+        runId = 0;
+        live.setLength(0);
+        snapshot = log;
         prefs.edit().remove(STARTED_AT).putString(LOG, log).apply();
         return log;
     }
 
-    String read() {
-        return prefs.getString(LOG, "");
+    synchronized String read() {
+        if (snapshot == null) snapshot = runId == 0 ? prefs.getString(LOG, "") : live.toString();
+        return snapshot;
     }
 
     File[] archives() {
@@ -123,7 +155,19 @@ final class TaskHistory {
         } catch (RuntimeException error) {
             Log.w("WarframeSurvival", "Could not read application exit history", error);
         }
-        String log = finish(read(), reason);
+        String recovered = read();
+        if (journal.isFile()) {
+            try {
+                String contents = readArchive(journal);
+                String prefix = startedAt + "\n";
+                if (contents.startsWith(prefix) && contents.length() > prefix.length()) {
+                    recovered = contents.substring(prefix.length());
+                }
+            } catch (IOException error) {
+                Log.w("WarframeSurvival", "读取中断任务日志失败", error);
+            }
+        }
+        String log = finish(recovered, reason);
         SmtpNotifications.deliver(context, SmtpNotifications.Event.INTERRUPTED, reason, log, null, null);
     }
 

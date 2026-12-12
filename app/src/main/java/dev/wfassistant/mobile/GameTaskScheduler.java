@@ -43,6 +43,8 @@ final class GameTaskScheduler {
     private boolean waitingForRelease;
     private long candidateRelicMilestone;
     private long detectedRelicMilestone;
+    private long searchDeadline;
+    private static final long SEARCH_TIMEOUT_MS = 15_000;
 
     GameTaskScheduler(List<Task> selectedTasks) {
         tasks = List.copyOf(selectedTasks);
@@ -55,11 +57,23 @@ final class GameTaskScheduler {
 
     State state() { return state; }
 
+    long takeMacroDelay() {
+        for (Task task : tasks) if (task instanceof MacroTask macro) return macro.takeMaxDelay();
+        return 0;
+    }
+
     Tick runFrame(Frame frame, long survivalSeconds, Tap tap) throws Exception {
         boolean relicScreen = frame.isRelicScreen();
         waitingForRelease = false;
+        long now = android.os.SystemClock.elapsedRealtime();
         if (relicEnabled) {
-            if (survivalSeconds >= 0) candidateRelicMilestone = relicMilestone(survivalSeconds);
+            if (survivalSeconds >= 0) {
+                long candidate = relicMilestone(survivalSeconds);
+                if (candidate != candidateRelicMilestone) {
+                    candidateRelicMilestone = candidate;
+                    searchDeadline = now + SEARCH_TIMEOUT_MS;
+                }
+            }
             if (relicScreen && candidateRelicMilestone > 0) detectedRelicMilestone = candidateRelicMilestone;
         }
         if (screenOwner == null && frame.hasImage()) {
@@ -73,7 +87,8 @@ final class GameTaskScheduler {
         }
 
         String status = state != State.NORMAL && screenOwner == null ? "选核桃页面 · 等待返回普通状态" : null;
-        boolean searchingForRelic = candidateRelicMilestone > 0 && candidateRelicMilestone != detectedRelicMilestone;
+        boolean searchingForRelic = candidateRelicMilestone > 0 && candidateRelicMilestone != detectedRelicMilestone
+                && now < searchDeadline;
         boolean waitingForUnmanagedRelicScreen = state == State.SELECTING_RELIC && screenOwner == null;
         int delay = searchingForRelic || waitingForUnmanagedRelicScreen ? INTERACTION_INTERVAL_MS : MONITOR_INTERVAL_MS;
         List<Task> scheduled = screenOwner != null ? List.of(screenOwner)
@@ -90,6 +105,7 @@ final class GameTaskScheduler {
                 case RETURN_TO_NORMAL -> {
                     state = State.NORMAL;
                     screenOwner = null;
+                    delay = 0; // Recheck a fresh frame immediately before resuming macros.
                 }
                 case WAIT -> {}
             }
@@ -112,6 +128,7 @@ final class GameTaskScheduler {
         state = State.NORMAL;
         screenOwner = null;
         waitingForRelease = false;
+        candidateRelicMilestone = detectedRelicMilestone = searchDeadline = 0;
         for (Task task : tasks) task.resumeAfterTakeover();
     }
 

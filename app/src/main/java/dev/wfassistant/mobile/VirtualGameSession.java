@@ -93,10 +93,18 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private volatile boolean manualTakeover;
     private final ControllerInput manualController = new ControllerInput();
     private final ControllerInput pauseController = new ControllerInput();
-    private final SurvivalClock survivalClock = new SurvivalClock();
-    private final SurvivalAlerts survivalAlerts = new SurvivalAlerts();
+    private final ScheduledThreadPoolExecutor recognition = new ScheduledThreadPoolExecutor(1,
+            task -> new Thread(task, "wf-recognition"));
+    private GameScanner scanner;
+    private long scanGeneration;
+    private java.util.concurrent.Future<?> inFlight;
+    private ScanStats stats;
+    private record PauseCheck(boolean oxygen, long seconds, boolean moved) {}
+    private PauseCheck pauseCheck;
     private VirtualDisplay display;
     private RegisteredGamepad gamepad;
+    private NativeGamepad nativePad;
+    private String padStatus = "手柄 · uinput";
     private VirtualGameDisplay virtualGameDisplay;
     private DesktopControl desktopControl;
     private DesktopVideo desktopVideo;
@@ -124,6 +132,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private long nextAlertScan;
     private long lastManualTouch;
     private long gestureStart;
+    private boolean userGesture;
     private int[] activeIds;
     private float[] activeXs, activeYs;
     private int maxTouches;
@@ -141,6 +150,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             }
         };
         worker.setRemoveOnCancelPolicy(true);
+        recognition.setRemoveOnCancelPolicy(true);
         displayPowerWorker.setRemoveOnCancelPolicy(true);
     }
 
@@ -150,6 +160,18 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     @Override public int phase() { return phase; }
     @Override public int taskOutcome() { return taskOutcome; }
     @Override public boolean manualTakeover() { return manualTakeover; }
+
+    @Override public android.os.Bundle snapshot() {
+        android.os.Bundle state = new android.os.Bundle();
+        state.putInt("phase", phase);
+        state.putBoolean("takeover", manualTakeover);
+        state.putString("status", message);
+        state.putLong("seconds", lastSurvivalSeconds);
+        state.putInt("oxygen", lastOxygenPercent);
+        state.putBoolean("frame", hasFrame());
+        state.putInt("outcome", taskOutcome);
+        return state;
+    }
 
     @Override public synchronized String taskLog() { return String.join("\n", log); }
 
@@ -244,7 +266,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         });
     }
 
-    @Override public void launch() {
+    @Override public void launch(boolean nativeGamepad) {
         worker.execute(() -> {
             if (phase != CLOSED) return;
             phase = OPENING;
@@ -260,6 +282,16 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                 gameUid = packageUid(GAME);
                 createDisplay(ComponentName.unflattenFromString(component));
                 int id = display.getDisplay().getDisplayId();
+                padStatus = "手柄 · uinput";
+                if (nativeGamepad) {
+                    try {
+                        nativePad = new NativeGamepad(id);
+                        padStatus = "手柄 · Android 原生";
+                    } catch (Exception error) {
+                        padStatus = "原生手柄不可用，已回退 uinput · " + error.getClass().getSimpleName();
+                        logEvent(padStatus);
+                    }
+                }
                 gameStartedAt = System.currentTimeMillis();
                 String result = command("/system/bin/am", "start", "--display", String.valueOf(id),
                         "--user", gameUser, "-f", String.valueOf(Intent.FLAG_ACTIVITY_NEW_TASK
@@ -504,9 +536,16 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                     return;
                 }
                 if (masked != MotionEvent.ACTION_DOWN && activeIds == null) return;
-                if (masked == MotionEvent.ACTION_DOWN && taskScheduler != null) taskScheduler.pauseNormalTasks();
+                if (masked == MotionEvent.ACTION_DOWN && taskScheduler != null && !manualTakeover) {
+                    taskScheduler.pauseNormalTasks();
+                    if (!pauseController.hasActiveInput()) {
+                        cancelPending();
+                        scheduleScan(GameTaskScheduler.INTERACTION_INTERVAL_MS);
+                    }
+                }
                 int targetUid = masked == MotionEvent.ACTION_DOWN ? manualTargetUid() : gestureUid;
                 sendTouch(action, ids, xs, ys, targetUid);
+                userGesture = activeIds != null;
                 if (masked == MotionEvent.ACTION_DOWN && phase == READY) message = targetUid == gameUid
                         ? "Warframe 已在虚拟屏打开" : "Google 选账号窗口 · 手动操作";
                 if (ids.length > maxTouches) {
@@ -520,12 +559,18 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             } finally {
                 lastManualTouch = SystemClock.uptimeMillis();
                 queuedManualTouches.decrementAndGet();
+                int actionMasked = action & MotionEvent.ACTION_MASK;
+                if (taskScheduler != null && !manualTakeover && !pauseController.hasActiveInput()
+                        && (actionMasked == MotionEvent.ACTION_UP || actionMasked == MotionEvent.ACTION_CANCEL)) {
+                    cancelPending();
+                    scheduleScan(MANUAL_TOUCH_SETTLE_MS);
+                }
             }
         });
     }
 
     @Override public boolean startSurvival(boolean relicEnabled, int limit, String macroJson, long pauseAtSeconds,
-                                           int oxygenThreshold) {
+                                           int oxygenThreshold, boolean compact, boolean diagnostics) {
         return requestOnWorker(() -> {
             if (phase != READY || manualTakeover) return false;
             if (limit < 0) {
@@ -555,6 +600,8 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                 pauseBelowOxygen = oxygenThreshold;
                 lowOxygenReadings = 0;
                 nextAlertScan = 0;
+                scanner = new GameScanner(compact);
+                stats = diagnostics ? new ScanStats() : null;
                 taskScheduler = new GameTaskScheduler(tasks);
                 taskOutcome = TASK_STOPPED;
                 phase = RUNNING;
@@ -569,7 +616,9 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                     if (timedPause == null) message = "低氧保险已启用 · 等待维生系统画面";
                 }
                 startTaskLog("开始任务 · " + String.join(" · ", progress));
-                pending = worker.schedule(this::scan, 0, TimeUnit.MILLISECONDS);
+                logEvent(padStatus);
+                logEvent("异步识别 · " + (compact ? "局部采样" : "全屏采样") + (diagnostics ? " · 已开启性能日志" : ""));
+                scheduleScan(0);
                 return true;
             } catch (Exception error) {
                 failTasks(error);
@@ -603,7 +652,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                 manualTakeover = false;
                 if (taskScheduler != null) {
                     taskScheduler.resumeAfterTakeover();
-                    pending = worker.schedule(this::scan, 0, TimeUnit.MILLISECONDS);
+                    scheduleScan(0);
                 }
                 message = taskScheduler == null ? "手动接管已结束" : "手动接管已结束 · 恢复任务";
             }
@@ -751,7 +800,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         private void pressKey(int key) throws Exception {
             if (keysDown.contains(key)) return;
             if (manualTakeover) checkTarget();
-            if (gamepad == null) {
+            if (nativePad == null && gamepad == null) {
                 Display target = display.getDisplay();
                 String uniqueId = (String) Display.class.getMethod("getUniqueId").invoke(target);
                 gamepad = new RegisteredGamepad(target.getDisplayId(), uniqueId);
@@ -769,9 +818,17 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
 
         private void sendKey(int key, boolean down) throws Exception {
             try {
-                gamepad.send(key, down);
+                if (nativePad != null) nativePad.send(key, down);
+                else gamepad.send(key, down);
             } catch (Exception error) {
-                gamepad.close();
+                if (nativePad != null) {
+                    nativePad.close();
+                    nativePad = null;
+                    padStatus = "原生手柄已断开，后续使用 uinput";
+                    logEvent(padStatus);
+                    left = right = StickPosition.CENTER;
+                }
+                if (gamepad != null) gamepad.close();
                 gamepad = null;
                 keysDown.clear();
                 throw error;
@@ -819,85 +876,106 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         }
     }
 
+    private void scheduleScan(long delay) {
+        pending = worker.schedule(this::scan, delay, TimeUnit.MILLISECONDS);
+    }
+
     private void scan() {
         pending = null;
         GameTaskScheduler scheduler = taskScheduler;
         if (scheduler == null || manualTakeover) return;
-        boolean waitingForRelease = scheduler.waitingForRelease() && manualTouchActive();
-        boolean checkAlerts = scheduler.state() == GameTaskScheduler.State.NORMAL
-                && SystemClock.elapsedRealtime() >= nextAlertScan;
-        if (waitingForRelease && !checkAlerts) {
-            pending = worker.schedule(this::scan, GameTaskScheduler.INTERACTION_INTERVAL_MS, TimeUnit.MILLISECONDS);
+        boolean normal = scheduler.state() == GameTaskScheduler.State.NORMAL;
+        boolean checkAlerts = normal && (pauseCheck != null || SystemClock.elapsedRealtime() >= nextAlertScan);
+        if ((scheduler.waitingForRelease() || userGesture) && !checkAlerts && manualTouchActive()) {
+            scheduleScan(GameTaskScheduler.INTERACTION_INTERVAL_MS);
             return;
         }
-        Bitmap screenshot = null;
         try {
             int id = display.getDisplay().getDisplayId();
             if (findGameTask(id, false) == null && restoreMovedTask(id)) {
                 scheduler.pauseNormalTasks();
-                pending = worker.schedule(this::scan, 700, TimeUnit.MILLISECONDS);
+                pauseCheck = null;
+                scheduleScan(700);
                 return;
             }
-            checkTarget();
-            screenshot = copyFrame();
-            SurvivalRecognition.Frame frame = new SurvivalRecognition.Frame(screenshot);
-            boolean normal = scheduler.state() == GameTaskScheduler.State.NORMAL && !frame.isRelicScreen();
-            if (normal && checkAlerts) {
-                nextAlertScan = SystemClock.elapsedRealtime() + GameTaskScheduler.MONITOR_INTERVAL_MS;
-                if (survivalAlerts.missionFailed(screenshot)) {
-                    beginTaskStop("识别到任务失败 · 已停止任务", TASK_ERROR);
-                    cancelTouches();
-                    return;
+            long generation = scanGeneration;
+            GameScanner active = scanner;
+            GpuPreview source = renderer;
+            boolean oxygenEnabled = pauseBelowOxygen > 0;
+            // One outstanding scan. Only the input worker may schedule its successor.
+            inFlight = recognition.submit(() -> {
+                try {
+                    GameScanner.Result result = active.read(source, normal, checkAlerts, oxygenEnabled);
+                    worker.execute(() -> {
+                        if (generation != scanGeneration || scheduler != taskScheduler || manualTakeover) return;
+                        inFlight = null;
+                        try {
+                            checkTarget();
+                            if (stats != null) stats.record(result, source, scheduler, this::logEvent);
+                            if (result.fallback() != null) logEvent(result.fallback());
+                            if (result.stale()) {
+                                scheduleScan(GameTaskScheduler.INTERACTION_INTERVAL_MS);
+                                return;
+                            }
+                            applyScan(scheduler, result, checkAlerts);
+                        } catch (Exception error) {
+                            failTasks(error);
+                        }
+                    });
+                } catch (Exception error) {
+                    worker.execute(() -> {
+                        if (generation == scanGeneration && scheduler == taskScheduler) failTasks(error);
+                    });
                 }
-                if (pauseBelowOxygen > 0) {
-                    int oxygen = survivalAlerts.oxygen(screenshot);
-                    if (oxygen >= 0) lastOxygenPercent = oxygen;
-                    if (hasConfirmedLowOxygen(oxygen) && !manualTouchActive()
-                            && sendPause(scheduler, "低氧保险", this::isLowOxygen)) {
-                        beginTaskStop("低氧保险触发 · 维生系统 " + oxygen + "% · 已发送 START", TASK_ERROR);
-                        return;
-                    }
-                }
-            }
-            if (waitingForRelease) {
-                pending = worker.schedule(this::scan, GameTaskScheduler.INTERACTION_INTERVAL_MS, TimeUnit.MILLISECONDS);
-                return;
-            }
-            long clock = normal
-                    ? readSurvivalClock(screenshot) : SurvivalClock.UNREADABLE;
-            if (timedPause != null && timedPause.reached(clock, SystemClock.elapsedRealtime())
-                    && sendPause(scheduler, "定时暂停", image -> {
-                        long updated = readSurvivalClock(image);
-                        return updated >= clock && updated <= clock + 1;
-                    })) {
-                beginTaskStop("定时暂停 · 生存 " + clock / 60 + " 分 " + clock % 60 + " 秒 · 已发送 START",
-                        TASK_COMPLETED);
-                return;
-            }
-            GameTaskScheduler.State previous = scheduler.state();
-            GameTaskScheduler.Tick tick = scheduler.runFrame(frame, clock, this::tapWhenIdle);
-            if (previous != scheduler.state()) logEvent(scheduler.state() == GameTaskScheduler.State.NORMAL
-                    ? "返回普通状态" : "识别到选核桃页面");
-            if (tick.status() != null && !tick.status().equals(message)) {
-                message = tick.status();
-                if (!message.startsWith("等待选核桃页面") && !message.startsWith("普通状态")) logEvent(message);
-            }
-            long delay = tick.delayMs();
-            if (scheduler.state() == GameTaskScheduler.State.NORMAL) {
-                long untilAlert = Math.max(1, nextAlertScan - SystemClock.elapsedRealtime());
-                delay = Math.min(delay, untilAlert);
-            }
-            pending = worker.schedule(this::scan, delay, TimeUnit.MILLISECONDS);
+            });
         } catch (Exception error) {
             failTasks(error);
-        } finally {
-            if (screenshot != null) screenshot.recycle();
         }
     }
 
-    private boolean isLowOxygen(Bitmap frame) {
-        int oxygen = survivalAlerts.oxygen(frame);
-        return oxygen >= 0 && oxygen < pauseBelowOxygen;
+    private void applyScan(GameTaskScheduler scheduler, GameScanner.Result result, boolean checkAlerts) throws Exception {
+        SurvivalRecognition.Frame frame = result.frame();
+        boolean normal = scheduler.state() == GameTaskScheduler.State.NORMAL && !frame.isRelicScreen();
+        if (result.failed()) {
+            beginTaskStop("识别到任务失败 · 已停止任务", TASK_ERROR);
+            cancelTouches();
+            return;
+        }
+        long clock = result.seconds();
+        if (clock >= 0) lastSurvivalSeconds = clock;
+        if (result.oxygen() >= 0) lastOxygenPercent = result.oxygen();
+        if (pauseCheck != null) {
+            confirmPause(result);
+            return;
+        }
+        if (normal && checkAlerts) {
+            nextAlertScan = SystemClock.elapsedRealtime() + GameTaskScheduler.MONITOR_INTERVAL_MS;
+            if (pauseBelowOxygen > 0 && hasConfirmedLowOxygen(result.oxygen()) && !manualTouchActive()) {
+                startPause(scheduler, true, clock);
+                return;
+            }
+        }
+        if (userGesture || (scheduler.waitingForRelease() && manualTouchActive())) {
+            scheduleScan(GameTaskScheduler.INTERACTION_INTERVAL_MS);
+            return;
+        }
+        if (timedPause != null && !manualTouchActive() && timedPause.reached(clock, SystemClock.elapsedRealtime())) {
+            startPause(scheduler, false, clock);
+            return;
+        }
+        GameTaskScheduler.State previous = scheduler.state();
+        GameTaskScheduler.Tick tick = scheduler.runFrame(frame, clock, this::tapWhenIdle);
+        if (previous != scheduler.state()) logEvent(scheduler.state() == GameTaskScheduler.State.NORMAL
+                ? "返回普通状态" : "识别到选核桃页面");
+        if (tick.status() != null && !tick.status().equals(message)) {
+            message = tick.status();
+            if (!message.startsWith("等待选核桃页面") && !message.startsWith("普通状态")) logEvent(message);
+        }
+        long delay = tick.delayMs();
+        if (scheduler.state() == GameTaskScheduler.State.NORMAL) {
+            delay = Math.min(delay, Math.max(1, nextAlertScan - SystemClock.elapsedRealtime()));
+        }
+        scheduleScan(delay);
     }
 
     private boolean hasConfirmedLowOxygen(int oxygen) {
@@ -910,41 +988,42 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         return lowOxygenReadings == 2;
     }
 
-    private boolean sendPause(GameTaskScheduler scheduler, String reason,
-                              java.util.function.Predicate<Bitmap> condition) throws Exception {
+    private void startPause(GameTaskScheduler scheduler, boolean oxygen, long seconds) throws Exception {
         scheduler.pauseNormalTasks();
         releaseTouches();
-        if (!confirmSurvivalFrame(condition)) return false;
-        logEvent(reason + " · 已释放输入，轻推左摇杆");
-        try {
+        pauseCheck = new PauseCheck(oxygen, seconds, false);
+        scheduleScan(0);
+    }
+
+    private void confirmPause(GameScanner.Result result) throws Exception {
+        PauseCheck check = pauseCheck;
+        pauseCheck = null;
+        boolean valid = check.oxygen ? result.oxygen() >= 0 && result.oxygen() < pauseBelowOxygen
+                : result.seconds() >= check.seconds && result.seconds() <= check.seconds + 1;
+        if (!valid || !result.frame().hasImage() || result.frame().isRelicScreen() || manualTouchActive()) {
+            scheduleScan(0);
+            return;
+        }
+        if (!check.moved) {
+            logEvent((check.oxygen ? "低氧保险" : "定时暂停") + " · 已释放输入，轻推左摇杆");
             pauseController.moveStick(SkillMacro.Stick.LEFT, new StickPosition(0, -0.65f));
-            SystemClock.sleep(120);
-            pauseController.moveStick(SkillMacro.Stick.LEFT, StickPosition.CENTER);
-            if (!confirmSurvivalFrame(condition)) return false;
-            pauseController.pressKey(KeyEvent.KEYCODE_BUTTON_START);
-            SystemClock.sleep(65);
-            return true;
-        } finally {
-            pauseController.reset();
+            pauseCheck = new PauseCheck(check.oxygen, check.seconds, true);
+            pending = worker.schedule(() -> {
+                try {
+                    pauseController.reset();
+                    scan();
+                } catch (Exception error) {
+                    failTasks(error);
+                }
+            }, 120, TimeUnit.MILLISECONDS);
+            return;
         }
-    }
-
-    private boolean confirmSurvivalFrame(java.util.function.Predicate<Bitmap> condition) throws Exception {
-        checkTarget();
-        Bitmap frame = copyFrame();
-        if (frame == null) return false;
-        try {
-            if (new SurvivalRecognition.Frame(frame).isRelicScreen()) return false;
-            return condition.test(frame);
-        } finally {
-            frame.recycle();
-        }
-    }
-
-    private long readSurvivalClock(Bitmap frame) {
-        long clock = survivalClock.read(frame);
-        if (clock >= 0) lastSurvivalSeconds = clock;
-        return clock;
+        pauseController.pressKey(KeyEvent.KEYCODE_BUTTON_START);
+        pending = worker.schedule(() -> {
+            String reason = check.oxygen ? "低氧保险触发 · 维生系统 " + result.oxygen() + "%"
+                    : "定时暂停 · 生存 " + check.seconds / 60 + " 分 " + check.seconds % 60 + " 秒";
+            beginTaskStop(reason + " · 已发送 START", check.oxygen ? TASK_ERROR : TASK_COMPLETED);
+        }, 65, TimeUnit.MILLISECONDS);
     }
 
     private void failTasks(Exception error) {
@@ -1027,7 +1106,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     }
 
     private boolean manualTouchActive() {
-        return activeIds != null || queuedManualTouches.get() > 0
+        return userGesture || queuedManualTouches.get() > 0
                 || SystemClock.uptimeMillis() - lastManualTouch < MANUAL_TOUCH_SETTLE_MS;
     }
 
@@ -1140,6 +1219,10 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     }
 
     private void sendJoystick(StickPosition left, StickPosition right) throws Exception {
+        if (nativePad != null) {
+            nativePad.move(left.x(), left.y(), right.x(), right.y());
+            return;
+        }
         MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
         pointer.id = 0;
         pointer.toolType = MotionEvent.TOOL_TYPE_UNKNOWN;
@@ -1204,6 +1287,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     }
 
     private void releaseTouches() throws Exception {
+        userGesture = false;
         if (activeIds == null) return;
         emitTouch(MotionEvent.ACTION_CANCEL, activeIds, activeXs, activeYs);
         activeIds = null;
@@ -1290,6 +1374,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             try {
                 release();
             } finally {
+                recognition.shutdownNow();
                 displayPowerWorker.shutdownNow();
                 if (previewSurface != null) previewSurface.release();
                 System.exit(0);
@@ -1298,12 +1383,21 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     }
 
     private void cancelPending() {
+        scanGeneration++;
+        pauseCheck = null;
+        if (inFlight != null) {
+            inFlight.cancel(false);
+            inFlight = null;
+        }
         if (pending != null) pending.cancel(false);
         pending = null;
     }
 
     private void detachTasks() {
         if (taskScheduler == null) return;
+        if (stats != null) stats.flush(renderer, taskScheduler, this::logEvent);
+        stats = null;
+        scanner = null;
         releasingTasks = taskScheduler;
         taskScheduler = null;
     }
@@ -1357,6 +1451,8 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         }
         cancelTouches();
         phase = CLOSED;
+        if (nativePad != null) nativePad.close();
+        nativePad = null;
         if (gamepad != null) gamepad.close();
         gamepad = null;
         if (virtualGameDisplay != null) virtualGameDisplay.close();

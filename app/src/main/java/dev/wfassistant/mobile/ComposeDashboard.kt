@@ -178,6 +178,24 @@ internal class ComposeDashboard(
     }
 
     @Composable
+    private fun PerformanceOption(key: String, default: Boolean, title: String, detail: String) {
+        val prefs = remember { activity.getSharedPreferences("performance", android.content.Context.MODE_PRIVATE) }
+        var enabled by remember(key) { mutableStateOf(prefs.getBoolean(key, default)) }
+        fun change(value: Boolean) {
+            enabled = value
+            prefs.edit().putBoolean(key, value).apply()
+        }
+        Row(Modifier.fillMaxWidth().clickable { change(!enabled) }.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge)
+                Text(detail, color = scheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            }
+            Switch(checked = enabled, onCheckedChange = ::change)
+        }
+    }
+
+    @Composable
     private fun Settings() {
         DashboardScreen("设置") {
             SectionLabel("常规")
@@ -209,6 +227,16 @@ internal class ComposeDashboard(
                             ) { Text(mode) }
                         }
                     }
+                }
+            }
+            SectionLabel("性能与实验")
+            DashboardCard {
+                PerformanceOption("compact", true, "局部采样", "下次任务生效。关闭后使用完整画面识别。")
+                DashboardDivider()
+                PerformanceOption("diagnostics", false, "性能日志", "下次任务记录收帧、识别耗时和宏调度延迟，每分钟汇总。")
+                if (android.os.Build.VERSION.SDK_INT >= 37) {
+                    DashboardDivider()
+                    PerformanceOption("native_pad", false, "原生手柄（实验）", "重新启动游戏后生效。按键无响应时关闭，恢复 uinput。")
                 }
             }
             SectionLabel("关于")

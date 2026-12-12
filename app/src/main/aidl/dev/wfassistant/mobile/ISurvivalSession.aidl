@@ -1,16 +1,17 @@
 package dev.wfassistant.mobile;
 
+import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.view.Surface;
 
 interface ISurvivalSession {
-    void launch() = 0;
+    void launch(boolean nativeGamepad) = 0;
     String status() = 1;
     boolean hasFrame() = 2;
     int phase() = 3;
     void touch(int action, in int[] ids, in float[] xs, in float[] ys) = 4;
     boolean closeGame(@nullable String confirmation) = 5;
-    boolean startSurvival(boolean relicEnabled, int relicLimit, String macroJson, long pauseAtSeconds, int pauseBelowOxygen) = 6;
+    boolean startSurvival(boolean relicEnabled, int relicLimit, String macroJson, long pauseAtSeconds, int pauseBelowOxygen, boolean compact, boolean diagnostics) = 6;
     void stopSurvival() = 7;
     boolean saveScreenshot(in ParcelFileDescriptor output) = 8;
     void setPreviewSurface(in Surface surface, int width, int height) = 9;
@@ -30,5 +31,6 @@ interface ISurvivalSession {
     long lastSurvivalSeconds() = 22;
     int taskOutcome() = 23;
     int lastOxygenPercent() = 24;
+    Bundle snapshot() = 25;
     void destroy() = 16777114;
 }

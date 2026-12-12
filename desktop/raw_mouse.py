@@ -3,6 +3,7 @@ import ctypes
 from ctypes import wintypes
 import sys
 import time
+import threading
 
 from PySide6.QtCore import QAbstractNativeEventFilter, Qt
 from PySide6.QtGui import QCursor
@@ -48,6 +49,7 @@ def windows_api():
     api.GetRawInputData.argtypes = [wintypes.HANDLE, wintypes.UINT, ctypes.c_void_p,
                                     ctypes.POINTER(wintypes.UINT), wintypes.UINT]
     api.GetRawInputData.restype = wintypes.UINT
+    api.GetForegroundWindow.restype = wintypes.HWND
     api.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     api.GetCursorPos.restype = wintypes.BOOL
     api.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -66,6 +68,8 @@ class RawMouseCapture(QAbstractNativeEventFilter):
         super().__init__()
         self.on_motion = on_motion
         self.api = api
+        self.sampler = None
+        self.stopping = threading.Event()
         self.active = False
         self.registered = False
         self.installed = False
@@ -76,20 +80,21 @@ class RawMouseCapture(QAbstractNativeEventFilter):
         self.last_raw_motion = float('-inf')
 
     def register(self, hwnd):
-        if self.api is None:
-            self.api = windows_api()
         # Flags=0: only foreground input; retain normal Qt keyboard/mouse events.
         device = RawInputDevice(1, 2, 0, hwnd)
         if not self.api.RegisterRawInputDevices(ctypes.byref(device), 1, ctypes.sizeof(device)):
             raise OSError(ctypes.get_last_error(), '无法注册鼠标原始输入')
         self.registered = True
 
-    def start(self, hwnd):
+    def start(self, hwnd, raw=True):
         if self.active:
             return
+        if self.api is None:
+            self.api = windows_api()
         try:
             try:
-                self.register(hwnd)
+                if raw:
+                    self.register(hwnd)
             except OSError:
                 # Cursor polling still works when Windows cannot register Raw Input.
                 pass
@@ -119,12 +124,27 @@ class RawMouseCapture(QAbstractNativeEventFilter):
             QApplication.setOverrideCursor(QCursor(Qt.CursorShape.BlankCursor))
             self.hidden = True
             self.active = True
+            if not raw:
+                self.stopping.clear()
+                self.sampler = threading.Thread(target=self._sample, args=(hwnd,), daemon=True)
+                self.sampler.start()
         except Exception:
             self.stop()
             raise
 
+    def _sample(self, hwnd):
+        # WM_TIMER can be delayed by mouse traffic and painting. Never touch Qt here.
+        while not self.stopping.wait(.008):
+            if self.api.GetForegroundWindow() != hwnd:
+                return
+            self.poll_position()
+
     def stop(self):
         self.active = False
+        self.stopping.set()
+        if self.sampler is not None and self.sampler.is_alive():
+            self.sampler.join()
+        self.sampler = None
         self.center = None
         self.last_raw_motion = float('-inf')
         if self.installed:

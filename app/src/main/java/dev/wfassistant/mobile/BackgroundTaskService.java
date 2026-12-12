@@ -39,15 +39,15 @@ public final class BackgroundTaskService extends Service {
     private TaskHistory history;
     private PowerManager.WakeLock wakeLock;
     private ISurvivalSession session;
-    private String header, sessionLog = "";
-    private final StringBuilder taskLog = new StringBuilder();
+    private String header;
+    private long runId;
     private long logCursor;
     private boolean foreground, finishing;
 
     static void start(Context context, boolean relic, int limit, String macroJson, long pauseAtSeconds, int pauseBelowOxygen) {
         GameConnection connection = AssistantApplication.connection(context);
         if (!connection.beginBackgroundTask()) return;
-        TaskHistory history = new TaskHistory(context);
+        TaskHistory history = AssistantApplication.history(context);
         PowerManager power = context.getSystemService(PowerManager.class);
         boolean exempt = power.isIgnoringBatteryOptimizations(context.getPackageName());
         boolean restricted = context.getSystemService(ActivityManager.class).isBackgroundRestricted();
@@ -67,7 +67,7 @@ public final class BackgroundTaskService extends Service {
                     .putExtra("pauseBelowOxygen", pauseBelowOxygen));
         } catch (RuntimeException error) {
             String reason = "系统拒绝启动后台任务 · " + error.getMessage();
-            String log = history.finish(history.read(), reason);
+            String log = history.finish(reason);
             SmtpNotifications.deliver(context, Event.ERROR, reason, log, null, null);
             connection.endBackgroundTask();
             Toast.makeText(context, "后台任务启动失败，详情见日志", Toast.LENGTH_LONG).show();
@@ -78,7 +78,7 @@ public final class BackgroundTaskService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         connection = AssistantApplication.connection(this);
-        history = new TaskHistory(this);
+        history = AssistantApplication.history(this);
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -106,6 +106,7 @@ public final class BackgroundTaskService extends Service {
 
         PowerManager power = getSystemService(PowerManager.class);
         header = history.read();
+        runId = history.runId();
         try {
             startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
             foreground = true;
@@ -132,7 +133,9 @@ public final class BackgroundTaskService extends Service {
         int pauseBelowOxygen = intent.getIntExtra("pauseBelowOxygen", 0);
         worker.execute(() -> {
             try {
-                boolean started = active.startSurvival(relic, limit, macro, pauseAtSeconds, pauseBelowOxygen);
+                var settings = getSharedPreferences("performance", MODE_PRIVATE);
+                boolean started = active.startSurvival(relic, limit, macro, pauseAtSeconds, pauseBelowOxygen,
+                        settings.getBoolean("compact", true), settings.getBoolean("diagnostics", false));
                 readSession(active, started);
             } catch (RemoteException | RuntimeException error) {
                 connectionLost(error);
@@ -173,11 +176,12 @@ public final class BackgroundTaskService extends Service {
     }
 
     private void readSession(ISurvivalSession active, boolean started) throws RemoteException {
-        int phase = active.phase();
-        String status = active.status();
-        String log = started ? collectLog(active) : null;
+        var snapshot = active.snapshot();
+        int phase = snapshot.getInt("phase");
+        String status = snapshot.getString("status", "");
+        if (started) collectLog(active);
         Event event = !started ? Event.ERROR : phase == VirtualGameSession.RUNNING ? null
-                : switch (active.taskOutcome()) {
+                : switch (snapshot.getInt("outcome")) {
                     case VirtualGameSession.TASK_COMPLETED -> Event.COMPLETED;
                     case VirtualGameSession.TASK_ERROR -> Event.ERROR;
                     default -> null;
@@ -186,11 +190,9 @@ public final class BackgroundTaskService extends Service {
                 ? completionScreenshot(active) : null;
         main.post(() -> {
             if (finishing) return;
-            if (log != null) sessionLog = log;
             if (!started) finish("任务未启动 · " + status, event, null);
             else if (phase != VirtualGameSession.RUNNING) finish("后台任务结束 · " + status, event, screenshot);
             else {
-                history.update(logText());
                 main.postDelayed(poll, 1_000);
             }
         });
@@ -212,19 +214,15 @@ public final class BackgroundTaskService extends Service {
         }
     }
 
-    private String collectLog(ISurvivalSession active) throws RemoteException {
+    private void collectLog(ISurvivalSession active) throws RemoteException {
         String[] batch = active.taskLogSince(logCursor);
-        if (batch.length == 0) return null;
+        if (batch.length == 0) return;
         long first = Long.parseLong(batch[0]);
-        if (first > logCursor + 1) appendLog("部分日志超出服务缓冲区 · " + (first - logCursor - 1) + " 条");
-        for (int i = 1; i < batch.length; i++) appendLog(batch[i]);
+        StringBuilder delta = new StringBuilder();
+        if (first > logCursor + 1) delta.append("\n部分日志超出服务缓冲区 · ").append(first - logCursor - 1).append(" 条");
+        for (int i = 1; i < batch.length; i++) delta.append('\n').append(batch[i]);
         logCursor = first + batch.length - 2;
-        return taskLog.toString();
-    }
-
-    private void appendLog(String entry) {
-        if (taskLog.length() > 0) taskLog.append('\n');
-        taskLog.append(entry);
+        history.append(runId, delta.toString());
     }
 
     private void stopSession(ISurvivalSession active) {
@@ -241,10 +239,6 @@ public final class BackgroundTaskService extends Service {
                 Event.INTERRUPTED, null));
     }
 
-    private String logText() {
-        return sessionLog.isEmpty() ? header : header + "\n" + sessionLog;
-    }
-
     private void finish(String reason, Event event, byte[] screenshot) {
         if (finishing) return;
         finishLogAndNotify(reason, event, screenshot, foreground ? () -> main.post(this::stopSelf) : null);
@@ -253,7 +247,7 @@ public final class BackgroundTaskService extends Service {
 
     private void finishLogAndNotify(String reason, Event event, byte[] screenshot, Runnable done) {
         finishing = true;
-        String log = header == null ? null : history.finish(logText(), reason);
+        String log = header == null ? null : history.finish(reason);
         SmtpNotifications.deliver(this, event, reason, log, screenshot, done);
     }
 

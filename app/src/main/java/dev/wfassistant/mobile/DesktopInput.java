@@ -168,7 +168,7 @@ final class DesktopInput implements AutoCloseable {
         }
     }
 
-    private static final class Event {
+    static final class Event {
         private final Object device;
         private final java.lang.reflect.Constructor<?> builder;
         private final Method first, second, build, send;

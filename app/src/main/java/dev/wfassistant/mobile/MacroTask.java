@@ -38,6 +38,13 @@ final class MacroTask implements GameTaskScheduler.Task {
     private int inputRejections;
     private boolean running;
     private boolean loggedJoystick;
+    private long dueAt, maxDelay;
+
+    long takeMaxDelay() {
+        long delay = maxDelay;
+        maxDelay = 0;
+        return delay;
+    }
 
     MacroTask(SkillMacro macro, ScheduledExecutorService worker, Input input,
               Consumer<String> log, Consumer<Exception> onFailure) {
@@ -59,6 +66,7 @@ final class MacroTask implements GameTaskScheduler.Task {
         if (!running && input.isIdle()) {
             running = true;
             log.accept("执行技能宏 · " + macro.name());
+            dueAt = android.os.SystemClock.uptimeMillis();
             pending = worker.schedule(this::advance, 0, TimeUnit.MILLISECONDS);
         }
         return new Step(running ? Decision.WAIT : Decision.WAIT_FOR_RELEASE, running ? "普通状态 · 技能宏 " + macro.name()
@@ -68,6 +76,7 @@ final class MacroTask implements GameTaskScheduler.Task {
     private void advance() {
         pending = null;
         if (!running) return;
+        maxDelay = Math.max(maxDelay, android.os.SystemClock.uptimeMillis() - dueAt);
         SkillMacro.Action action = pressed;
         boolean releasingPrevious = action != null;
         try {
@@ -103,6 +112,7 @@ final class MacroTask implements GameTaskScheduler.Task {
             inputRejections = 0;
             actionIndex++;
             int delay = !hasDelay && actionIndex == macro.actions().size() ? 16 : action.milliseconds();
+            dueAt = android.os.SystemClock.uptimeMillis() + delay;
             pending = worker.schedule(this::advance, delay, TimeUnit.MILLISECONDS);
         } catch (Exception error) {
             String detail = input.describeTemporaryRejection(error);
@@ -118,6 +128,7 @@ final class MacroTask implements GameTaskScheduler.Task {
                 }
                 log.accept("技能宏输入暂未送达 · " + operation + " · " + detail + " · 正在重试");
             }
+            dueAt = android.os.SystemClock.uptimeMillis() + INPUT_RETRY_MS;
             pending = worker.schedule(this::advance, INPUT_RETRY_MS, TimeUnit.MILLISECONDS);
         }
     }

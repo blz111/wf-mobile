@@ -7,6 +7,11 @@ import rikka.shizuku.ShizukuProvider;
 
 public final class AssistantApplication extends Application {
     private GameConnection gameConnection;
+    private TaskHistory history;
+
+    static TaskHistory history(Context context) {
+        return ((AssistantApplication) context.getApplicationContext()).history;
+    }
 
     static GameConnection connection(Context context) {
         AssistantApplication app = (AssistantApplication) context.getApplicationContext();
@@ -16,7 +21,8 @@ public final class AssistantApplication extends Application {
 
     @Override public void onCreate() {
         super.onCreate();
-        new TaskHistory(this).recoverInterruptedRun();
+        history = new TaskHistory(this);
+        history.recoverInterruptedRun();
     }
 
     @Override protected void attachBaseContext(Context base) {

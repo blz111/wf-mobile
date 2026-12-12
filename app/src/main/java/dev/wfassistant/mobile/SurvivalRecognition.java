@@ -26,74 +26,49 @@ final class SurvivalRecognition {
     private static final Anchor NO_RELIC_SELECTED = new Anchor(155, 132, 23, 21, false,
             "AAAA/v8f/P8P/P8H/P8D/P8B/P8A/H8A/D8A/B8A/A8A/AcA/AMA/AEA/AAAfAAAPAAAHAAADAAABAAAAA==");
 
-    static final class Frame {
-        private final Bitmap screenshot;
-        private Boolean selection;
-        private Confirmation confirmation;
-
-        Frame(Bitmap screenshot) { this.screenshot = screenshot; }
-
-        boolean hasImage() { return screenshot != null; }
-
-        boolean isRelicScreen() { return relicSelection() || relicConfirmation() != Confirmation.NONE; }
-
-        boolean relicSelection() {
-            // 手柄模式的提示图标会把按钮文字向右推约 12 像素。
-            if (selection == null) selection = hasImage() && EQUIP.matches(screenshot, 16, 2, 0.75);
-            return selection;
+    record Frame(boolean hasImage, boolean relicSelection, Confirmation relicConfirmation,
+                 boolean relicSelectionHint, boolean noRelicSelected) {
+        static Frame detect(Bitmap image) {
+            if (!ScanRegions.valid(image)) return new Frame(false, false, Confirmation.NONE, false, false);
+            boolean selection = EQUIP.matches(image, 16, 2, 0.75);
+            Confirmation confirmation = detectConfirmation(image);
+            return new Frame(true, selection, confirmation,
+                    selection && SELECT_RELIC_HINT.matches(image, 3, 2, 0.75),
+                    selection && NO_RELIC_SELECTED.matches(image, 2, 2, 0.78));
         }
 
-        boolean relicSelectionHint() { return SELECT_RELIC_HINT.matches(screenshot, 3, 2, 0.75); }
+        boolean isRelicScreen() { return relicSelection || relicConfirmation != Confirmation.NONE; }
 
-        boolean noRelicSelected() { return NO_RELIC_SELECTED.matches(screenshot, 2, 2, 0.78); }
-
-        Confirmation relicConfirmation() {
-            if (confirmation == null) confirmation = detectConfirmation();
-            return confirmation;
-        }
-
-        private Confirmation detectConfirmation() {
-            if (!hasImage() || !YES.matches(screenshot, 2, 2, 0.78)
-                    || !NO.matches(screenshot, 2, 2, 0.78)) return Confirmation.NONE;
-            if (NO_RELIC_PROMPT.matches(screenshot, 8, 4, 0.78)) return Confirmation.WITHOUT_RELIC;
-            if (PROMPT.matches(screenshot, 56, 5, 0.75)) return Confirmation.EQUIP;
+        private static Confirmation detectConfirmation(Bitmap image) {
+            if (!YES.matches(image, 2, 2, 0.78) || !NO.matches(image, 2, 2, 0.78)) return Confirmation.NONE;
+            if (NO_RELIC_PROMPT.matches(image, 8, 4, 0.78)) return Confirmation.WITHOUT_RELIC;
+            if (PROMPT.matches(image, 56, 5, 0.75)) return Confirmation.EQUIP;
             return Confirmation.NONE;
         }
     }
 
-    private record Anchor(int x, int y, int width, int height, boolean white, BitSet mask) {
+    private record Anchor(int x, int y, int width, int height, boolean white, BinaryRows.Template mask) {
         Anchor(int x, int y, int width, int height, boolean white, String encoded) {
-            this(x, y, width, height, white, BitSet.valueOf(Base64.decode(encoded, Base64.DEFAULT)));
+            this(x, y, width, height, white, new BinaryRows.Template(width, height, BitSet.valueOf(Base64.decode(encoded, Base64.DEFAULT))));
         }
 
         boolean matches(Bitmap frame, int radiusX, int radiusY, double threshold) {
             int stride = width + 2 * radiusX;
             int rows = height + 2 * radiusY;
             int[] colors = new int[stride * rows];
-            frame.getPixels(colors, 0, stride, x - radiusX, y - radiusY, stride, rows);
-            boolean[] foreground = new boolean[colors.length];
+            ScanRegions.read(frame, colors, x - radiusX, y - radiusY, stride, rows);
+            BinaryRows foreground = new BinaryRows(stride, rows);
             for (int i = 0; i < colors.length; i++) {
                 int r = (colors[i] >> 16) & 255;
                 int g = (colors[i] >> 8) & 255;
                 int b = colors[i] & 255;
-                foreground[i] = white ? Math.min(r, Math.min(g, b)) >= 170
+                if (white ? Math.min(r, Math.min(g, b)) >= 170
                         && Math.max(r, Math.max(g, b)) - Math.min(r, Math.min(g, b)) <= 45
-                        : r >= 128 && g >= 104 && r - g >= -4 && r - g <= 48 && g - b >= 17;
+                        : r >= 128 && g >= 104 && r - g >= -4 && r - g <= 48 && g - b >= 17) foreground.set(i % stride, i / stride);
             }
-            int expected = mask.cardinality();
             for (int dy = 0; dy <= 2 * radiusY; dy++) {
                 for (int dx = 0; dx <= 2 * radiusX; dx++) {
-                    int hits = 0;
-                    int observed = 0;
-                    for (int row = 0; row < height; row++) {
-                        int offset = (dy + row) * stride + dx;
-                        for (int col = 0; col < width; col++) {
-                            if (!foreground[offset + col]) continue;
-                            observed++;
-                            if (mask.get(row * width + col)) hits++;
-                        }
-                    }
-                    if (2 * hits >= threshold * (expected + observed)) return true;
+                    if (mask.score(foreground, dx, dy) >= threshold) return true;
                 }
             }
             return false;

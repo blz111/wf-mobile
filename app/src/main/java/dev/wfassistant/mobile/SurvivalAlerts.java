@@ -34,6 +34,10 @@ final class SurvivalAlerts {
             new Mask(15, 13, "/g/bw+hhZjATkMnZshGJQEYgIwgRhAUBAQ==")
     };
 
+    private static final BinaryRows.Template OXYGEN_LABEL = new BinaryRows.Template(TITLE.width, TITLE.height, TITLE.bits);
+    private final BinaryRows whiteRows = new BinaryRows(WIDTH, HEIGHT);
+    private final BinaryRows redRows = new BinaryRows(WIDTH, HEIGHT);
+    private final BinaryRows grayRows = new BinaryRows(WIDTH, HEIGHT);
     private final int[] pixels = new int[WIDTH * HEIGHT];
     private final boolean[] white = new boolean[pixels.length];
     private final boolean[] gray = new boolean[pixels.length];
@@ -42,9 +46,9 @@ final class SurvivalAlerts {
     private final boolean[] gold = new boolean[failurePixels.length];
 
     boolean missionFailed(Bitmap frame) {
-        if (frame == null || frame.getWidth() != 1280 || frame.getHeight() != 720) return false;
+        if (!ScanRegions.valid(frame)) return false;
         int width = 276;
-        frame.getPixels(failurePixels, 0, width, 923, 383, width, 72);
+        ScanRegions.read(frame, failurePixels, 923, 383, width, 72);
         for (int i = 0; i < failurePixels.length; i++) {
             int r = (failurePixels[i] >> 16) & 255;
             int g = (failurePixels[i] >> 8) & 255;
@@ -60,8 +64,8 @@ final class SurvivalAlerts {
     }
 
     int oxygen(Bitmap frame) {
-        if (frame == null || frame.getWidth() < LEFT + WIDTH || frame.getHeight() < TOP + HEIGHT) return UNREADABLE;
-        frame.getPixels(pixels, 0, WIDTH, LEFT, TOP, WIDTH, HEIGHT);
+        if (!ScanRegions.valid(frame)) return UNREADABLE;
+        ScanRegions.read(frame, pixels, LEFT, TOP, WIDTH, HEIGHT);
         for (int i = 0; i < pixels.length; i++) {
             int r = (pixels[i] >> 16) & 255, g = (pixels[i] >> 8) & 255, b = pixels[i] & 255;
             int min = Math.min(r, Math.min(g, b));
@@ -70,15 +74,18 @@ final class SurvivalAlerts {
             gray[i] = min >= 98 && spread <= 36;
             red[i] = r >= 155 && r - g >= 95 && r - b >= 90;
         }
+        whiteRows.pack(white, WIDTH);
+        grayRows.pack(gray, WIDTH);
+        redRows.pack(red, WIDTH);
         for (int y = 0; y <= HEIGHT - 31; y++) {
             for (int x = 2; x <= 6; x++) {
-                boolean whiteTitle = TITLE.score(white, WIDTH, x, y, 1) >= 0.78;
+                boolean whiteTitle = OXYGEN_LABEL.score(whiteRows, x, y) >= 0.78;
                 if (whiteTitle) {
                     int value = readPercent(white, x, y + 18);
                     if (value >= 0) return value;
                 }
-                if (whiteTitle || TITLE.score(red, WIDTH, x, y, 1) >= 0.72
-                        || TITLE.score(gray, WIDTH, x, y, 1) >= 0.78) {
+                if (whiteTitle || OXYGEN_LABEL.score(redRows, x, y) >= 0.72
+                        || OXYGEN_LABEL.score(grayRows, x, y) >= 0.78) {
                     int value = readPercent(red, x, y + 18);
                     if (value >= 0) return value;
                 }

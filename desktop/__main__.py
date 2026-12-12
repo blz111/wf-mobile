@@ -3,7 +3,7 @@ import threading
 
 from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, Signal
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget
 
 from .raw_mouse import RawMouseCapture
 from .transport import Session, devices
@@ -100,6 +100,8 @@ class Window(QMainWindow):
         self.dx = self.dy = 0
         self.raw_mouse = RawMouseCapture(self.move_mouse)
         self.preview = Preview()
+        self.raw_mode = QCheckBox('原始鼠标输入')
+        self.raw_mode.setToolTip('高回报率鼠标转视角卡顿时取消勾选。下次接管生效。')
         self.device = QComboBox()
         refresh = QPushButton('刷新设备')
         refresh.clicked.connect(self.refresh_devices)
@@ -113,6 +115,7 @@ class Window(QMainWindow):
         controls = QHBoxLayout()
         for widget in (QLabel('USB 设备'), self.device, refresh, self.connect_button, self.capture_button):
             controls.addWidget(widget)
+        controls.addWidget(self.raw_mode)
         controls.addStretch()
         body = QWidget()
         layout = QVBoxLayout(body)
@@ -172,7 +175,7 @@ class Window(QMainWindow):
                 self.releasing = False
             elif accepted and self.requested and self.isActiveWindow():
                 try:
-                    self.raw_mouse.start(int(self.winId()))
+                    self.raw_mouse.start(int(self.winId()), raw=self.raw_mode.isChecked())
                     self.captured = True
                     self.status.setText('正在转发键鼠 · 若仍显示触屏按钮，轻按 W · F10 释放')
                 except Exception as error:
@@ -212,16 +215,20 @@ class Window(QMainWindow):
         self.capture_button.setText('停止接管  F10' if self.requested else '开始接管  F10')
 
     def release_capture(self):
+        self.captured = False
+        self.raw_mouse.stop()
         if self.requested and self.session is not None:
             self.session.send(b'E')
             self.releasing = True
         self.requested = self.captured = False
         self.dx = self.dy = 0
-        self.raw_mouse.stop()
         self.capture_button.setText('开始接管  F10')
 
     def move_mouse(self, dx, dy):
         if self.captured:
+            if self.raw_mouse.sampler is not None:
+                self.session.send(b'M', dx, dy)
+                return
             self.dx += dx
             self.dy += dy
 
@@ -231,7 +238,7 @@ class Window(QMainWindow):
             self.dx = self.dy = 0
 
     def update_preview(self):
-        if self.captured and self.isActiveWindow():
+        if self.captured and self.raw_mouse.sampler is None and self.isActiveWindow():
             self.raw_mouse.poll_position()
         self.flush_motion()
 
