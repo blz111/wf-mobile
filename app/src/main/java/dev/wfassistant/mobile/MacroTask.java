@@ -21,6 +21,7 @@ final class MacroTask implements GameTaskScheduler.Task {
         boolean press(SkillMacro.Action action) throws Exception;
         void release(SkillMacro.Action action) throws Exception;
         void resetController() throws Exception;
+        default void pause() throws Exception { resetController(); }
         default String describeTemporaryRejection(Exception error) { return null; }
     }
 
@@ -110,7 +111,7 @@ final class MacroTask implements GameTaskScheduler.Task {
                 return;
             }
             if (inputRejections++ % 20 == 0) {
-                String operation = "释放手柄输入";
+                String operation = "释放宏输入";
                 if (action != null) {
                     operation = (releasingPrevious ? "释放第 " + actionIndex : "执行第 " + (actionIndex + 1))
                             + " 步 · " + action.describe();
@@ -132,13 +133,13 @@ final class MacroTask implements GameTaskScheduler.Task {
             releasePressed();
         } catch (Exception error) {
             try {
-                input.resetController();
+                input.pause();
             } catch (Exception resetError) {
                 error.addSuppressed(resetError);
             }
             throw error;
         }
-        input.resetController();
+        input.pause();
     }
 
     private void releasePressed() throws Exception {

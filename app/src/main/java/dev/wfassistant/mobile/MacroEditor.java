@@ -146,7 +146,9 @@ final class MacroEditor {
     private void selectAction() {
         SkillMacro.Kind[] kinds = {SkillMacro.Kind.TAP, SkillMacro.Kind.HOLD, SkillMacro.Kind.WAIT,
                 SkillMacro.Kind.GAMEPAD_DOWN, SkillMacro.Kind.GAMEPAD_UP,
-                SkillMacro.Kind.JOYSTICK_MOVE, SkillMacro.Kind.JOYSTICK_CENTER};
+                SkillMacro.Kind.JOYSTICK_MOVE, SkillMacro.Kind.JOYSTICK_CENTER,
+                SkillMacro.Kind.KEYBOARD_DOWN, SkillMacro.Kind.KEYBOARD_UP,
+                SkillMacro.Kind.MOUSE_DOWN, SkillMacro.Kind.MOUSE_UP};
         String[] labels = new String[kinds.length];
         for (int i = 0; i < kinds.length; i++) labels[i] = kinds[i].label;
         new AlertDialog.Builder(context).setTitle("添加动作")
@@ -273,6 +275,11 @@ final class MacroEditor {
         }
         Spinner keys = kind.isKey() ? choice(form, "按键", List.of(SkillMacro.GAMEPAD_LABELS),
                 action == null ? 0 : SkillMacro.keyIndex(action.key())) : null;
+        EditText keyboard = kind.isKeyboard() ? field(form, "键盘键名", action == null ? "" : action.detail(),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) : null;
+        if (keyboard != null) keyboard.setHint("W、SPACE、SHIFT_LEFT");
+        Spinner mouse = kind.isMouse() ? choice(form, "鼠标按钮", List.of(SkillMacro.MouseButton.values()),
+                action == null ? 0 : SkillMacro.MouseButton.fromCode(action.key()).ordinal()) : null;
         boolean joystick = kind.isStick();
         LinearLayout axes = joystick ? row(form, 6) : null;
         Spinner stick = joystick ? choice(fieldColumn(axes, 0), "摇杆", List.of(SkillMacro.Stick.values()),
@@ -283,7 +290,8 @@ final class MacroEditor {
             case TAP -> 45;
             case GAMEPAD -> 100;
             case WAIT, HOLD, JOYSTICK -> 500;
-            case GAMEPAD_DOWN, GAMEPAD_UP, JOYSTICK_MOVE, JOYSTICK_CENTER -> 0;
+            case GAMEPAD_DOWN, GAMEPAD_UP, JOYSTICK_MOVE, JOYSTICK_CENTER,
+                    KEYBOARD_DOWN, KEYBOARD_UP, MOUSE_DOWN, MOUSE_UP -> 0;
         };
         EditText duration = kind == SkillMacro.Kind.TAP || kind.isInstant() ? null : field(form,
                 kind == SkillMacro.Kind.WAIT ? "等待时间（毫秒）" : joystick ? "推住时间（毫秒）" : "按住时间（毫秒）",
@@ -303,11 +311,15 @@ final class MacroEditor {
             try {
                 int milliseconds = duration == null
                         ? (action == null ? defaultTime : action.milliseconds()) : number(duration);
+                int code = 0;
+                if (keys != null) code = SkillMacro.GAMEPAD_KEYS[keys.getSelectedItemPosition()];
+                if (keyboard != null) code = SkillMacro.keyboardCode(keyboard.getText().toString());
+                if (mouse != null) code = ((SkillMacro.MouseButton) mouse.getSelectedItem()).code;
                 SkillMacro.Action updated = joystick
                         ? new SkillMacro.Action(kind, 0, 0, 0, milliseconds, (SkillMacro.Stick) stick.getSelectedItem(),
                                 direction == null ? null : (SkillMacro.Direction) direction.getSelectedItem())
                         : new SkillMacro.Action(kind, x == null ? 0 : number(x), y == null ? 0 : number(y),
-                                keys == null ? 0 : SkillMacro.GAMEPAD_KEYS[keys.getSelectedItemPosition()], milliseconds);
+                                code, milliseconds);
                 if (index < 0) draft.add(updated);
                 else draft.set(index, updated);
                 renderSteps();
@@ -459,13 +471,17 @@ final class MacroEditor {
     }
 
     private EditText field(LinearLayout parent, String label, String value) {
+        return field(parent, label, value, InputType.TYPE_CLASS_NUMBER);
+    }
+
+    private EditText field(LinearLayout parent, String label, String value, int inputType) {
         EditText input = new EditText(parent.getContext());
         input.setId(View.generateViewId());
         TextView caption = text(label, 13, SECONDARY, true);
         caption.setLabelFor(input.getId());
         parent.addView(caption, spaced(-1, -2, 9));
         input.setSingleLine(true);
-        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setInputType(inputType);
         input.setText(value);
         input.setTextSize(16);
         input.setPadding(dp(10), 0, dp(10), 0);

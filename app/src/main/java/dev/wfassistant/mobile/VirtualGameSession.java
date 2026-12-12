@@ -37,6 +37,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -95,6 +96,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private final SurvivalClock survivalClock = new SurvivalClock();
     private final SurvivalAlerts survivalAlerts = new SurvivalAlerts();
     private VirtualDisplay display;
+    private RegisteredGamepad gamepad;
     private VirtualGameDisplay virtualGameDisplay;
     private DesktopControl desktopControl;
     private DesktopVideo desktopVideo;
@@ -665,6 +667,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
 
     private final class MacroInput implements MacroTask.Input {
         private final ControllerInput controller = new ControllerInput();
+        private DesktopInput keyboardMouse;
 
         @Override public boolean isIdle() { return !manualTakeover && !manualTouchActive(); }
 
@@ -676,6 +679,8 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                 case JOYSTICK, JOYSTICK_MOVE -> controller.moveStick(action.stick(),
                         new StickPosition(action.direction().x, action.direction().y));
                 case TAP, HOLD -> sendPoint(MotionEvent.ACTION_DOWN, new Point(action.x(), action.y()));
+                case KEYBOARD_DOWN -> desktopInput().sendKey(action.key(), true);
+                case MOUSE_DOWN -> desktopInput().sendButton(action.key(), true);
                 default -> throw new IllegalArgumentException("此动作无需按下");
             }
             return true;
@@ -686,11 +691,36 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
                 case GAMEPAD, GAMEPAD_UP -> controller.releaseKey(action.key());
                 case JOYSTICK, JOYSTICK_CENTER -> controller.moveStick(action.stick(), StickPosition.CENTER);
                 case TAP, HOLD -> sendPoint(MotionEvent.ACTION_UP, new Point(action.x(), action.y()));
+                case KEYBOARD_UP -> { if (keyboardMouse != null) keyboardMouse.sendKey(action.key(), false); }
+                case MOUSE_UP -> { if (keyboardMouse != null) keyboardMouse.sendButton(action.key(), false); }
                 default -> throw new IllegalArgumentException("此动作无需松开");
             }
         }
 
-        @Override public void resetController() throws Exception { controller.reset(); }
+        private DesktopInput desktopInput() throws Exception {
+            if (keyboardMouse == null) keyboardMouse = virtualGameDisplay.openDesktopInput(gameUid);
+            return keyboardMouse;
+        }
+
+        @Override public void resetController() throws Exception {
+            try {
+                controller.reset();
+            } finally {
+                if (keyboardMouse != null) keyboardMouse.releaseHeld();
+            }
+        }
+
+        @Override public void pause() throws Exception {
+            try {
+                controller.reset();
+            } finally {
+                if (keyboardMouse != null) {
+                    DesktopInput previous = keyboardMouse;
+                    keyboardMouse = null;
+                    previous.close();
+                }
+            }
+        }
 
         @Override public String describeTemporaryRejection(Exception error) {
             if (error instanceof InputRejectedException rejected && rejected.getCause() == null) {
@@ -715,21 +745,37 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     }
 
     private final class ControllerInput {
-        private final Map<Integer, Long> keysDown = new LinkedHashMap<>();
+        private final Set<Integer> keysDown = new LinkedHashSet<>();
         private StickPosition left = StickPosition.CENTER, right = StickPosition.CENTER;
 
         private void pressKey(int key) throws Exception {
-            if (keysDown.containsKey(key)) return;
-            long downTime = SystemClock.uptimeMillis();
-            sendGamepad(KeyEvent.ACTION_DOWN, key, downTime);
-            keysDown.put(key, downTime);
+            if (keysDown.contains(key)) return;
+            if (manualTakeover) checkTarget();
+            if (gamepad == null) {
+                Display target = display.getDisplay();
+                String uniqueId = (String) Display.class.getMethod("getUniqueId").invoke(target);
+                gamepad = new RegisteredGamepad(target.getDisplayId(), uniqueId);
+                logEvent("虚拟手柄已连接 · 游戏虚拟屏 " + target.getDisplayId());
+            }
+            sendKey(key, true);
+            keysDown.add(key);
         }
 
         private void releaseKey(int key) throws Exception {
-            Long downTime = keysDown.get(key);
-            if (downTime == null) return;
-            sendGamepad(KeyEvent.ACTION_UP, key, downTime);
+            if (!keysDown.contains(key)) return;
+            sendKey(key, false);
             keysDown.remove(key);
+        }
+
+        private void sendKey(int key, boolean down) throws Exception {
+            try {
+                gamepad.send(key, down);
+            } catch (Exception error) {
+                gamepad.close();
+                gamepad = null;
+                keysDown.clear();
+                throw error;
+            }
         }
 
         private void moveStick(SkillMacro.Stick stick, StickPosition position) throws Exception {
@@ -749,7 +795,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             boolean sticksMoved = !left.equals(StickPosition.CENTER) || !right.equals(StickPosition.CENTER);
             if (keysDown.isEmpty() && !sticksMoved) return;
             IOException failure = new ControllerReleaseException();
-            for (int key : List.copyOf(keysDown.keySet())) {
+            for (int key : List.copyOf(keysDown)) {
                 try {
                     releaseKey(key);
                 } catch (Exception error) {
@@ -1093,12 +1139,6 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         }
     }
 
-    private void sendGamepad(int action, int key, long downTime) throws Exception {
-        KeyEvent event = new KeyEvent(downTime, SystemClock.uptimeMillis(), action, key,
-                0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_GAMEPAD);
-        injectToGame(event, gameUid);
-    }
-
     private void sendJoystick(StickPosition left, StickPosition right) throws Exception {
         MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
         pointer.id = 0;
@@ -1147,10 +1187,6 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         }
 
         private static String describe(InputEvent event) {
-            if (event instanceof KeyEvent key) {
-                return "手柄按键 " + (key.getAction() == KeyEvent.ACTION_DOWN ? "DOWN " : "UP ")
-                        + KeyEvent.keyCodeToString(key.getKeyCode());
-            }
             MotionEvent motion = (MotionEvent) event;
             String source = motion.isFromSource(InputDevice.SOURCE_JOYSTICK) ? "摇杆事件" : "触摸事件";
             return source + " " + MotionEvent.actionToString(motion.getAction());
@@ -1321,6 +1357,8 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         }
         cancelTouches();
         phase = CLOSED;
+        if (gamepad != null) gamepad.close();
+        gamepad = null;
         if (virtualGameDisplay != null) virtualGameDisplay.close();
         virtualGameDisplay = null;
         display = null;

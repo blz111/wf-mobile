@@ -3,10 +3,13 @@ package dev.wfassistant.mobile;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.InputEvent;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 
 final class DesktopInput implements AutoCloseable {
@@ -65,23 +68,31 @@ final class DesktopInput implements AutoCloseable {
             }
             case 'B' -> {
                 if (BUTTONS.contains(first) && (second == 11 || second == 12)) {
-                    sendHeld(button, buttonsDown, first, second == 11, 11, 12);
+                    sendButton(first, second == 11);
                 }
             }
             case 'W' -> scroll.send(clamp(first / 120f, 1), clamp(second / 120f, 1));
             case 'K' -> {
-                if (first > 0 && first <= android.view.KeyEvent.getMaxKeyCode() && (second == 0 || second == 1)) {
-                    sendHeld(key, keysDown, first, second == 0, 0, 1);
+                if (first > 0 && first <= KeyEvent.getMaxKeyCode() && (second == 0 || second == 1)) {
+                    sendKey(first, second == 0);
                 }
             }
             default -> throw new IllegalArgumentException("未知桌面输入类型");
         }
     }
 
+    void sendKey(int code, boolean down) throws Exception {
+        sendHeld(key, keysDown, code, down, KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP);
+    }
+
+    void sendButton(int code, boolean down) throws Exception {
+        sendHeld(button, buttonsDown, code, down, MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE);
+    }
+
     private static void sendHeld(Event event, Set<Integer> held, int code, boolean down, int press, int release)
             throws Exception {
         if (down == held.contains(code)) return;
-        event.send(code, down ? press : release);
+        if (!event.send(code, down ? press : release)) throw new IOException("系统拒绝键鼠输入 · " + code);
         if (down) held.add(code);
         else held.remove(code);
     }
@@ -92,8 +103,9 @@ final class DesktopInput implements AutoCloseable {
 
     @Override public void close() throws Exception {
         try {
-            for (int code : keysDown) release(key, code, 1);
-            for (int code : buttonsDown) release(button, code, 12);
+            releaseHeld();
+        } catch (IOException error) {
+            android.util.Log.w("WarframeDesktop", "Could not release desktop input", error);
         } finally {
             try {
                 keyboard.close();
@@ -103,12 +115,15 @@ final class DesktopInput implements AutoCloseable {
         }
     }
 
-    private static void release(Event event, int code, int action) {
-        try {
-            event.send(code, action);
-        } catch (Exception error) {
-            android.util.Log.w("WarframeDesktop", "Could not release desktop input " + code, error);
+    void releaseHeld() throws IOException {
+        IOException failure = new IOException("释放键鼠输入失败");
+        for (int code : List.copyOf(keysDown)) {
+            try { sendKey(code, false); } catch (Exception error) { failure.addSuppressed(error); }
         }
+        for (int code : List.copyOf(buttonsDown)) {
+            try { sendButton(code, false); } catch (Exception error) { failure.addSuppressed(error); }
+        }
+        if (failure.getSuppressed().length > 0) throw failure;
     }
 
     private static final class RelativeMotion {
@@ -170,11 +185,11 @@ final class DesktopInput implements AutoCloseable {
             send = device.getClass().getMethod(sender, eventType);
         }
 
-        void send(Object a, Object b) throws Exception {
+        boolean send(Object a, Object b) throws Exception {
             Object event = builder.newInstance();
             first.invoke(event, a);
             second.invoke(event, b);
-            VirtualGameDisplay.invoke(send, device, build.invoke(event));
+            return !Boolean.FALSE.equals(VirtualGameDisplay.invoke(send, device, build.invoke(event)));
         }
     }
 }

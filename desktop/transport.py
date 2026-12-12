@@ -17,13 +17,19 @@ HIDDEN = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else 
 
 
 def find_adb():
-    reference = Path(os.getenv('PHONE_KEYMAPPER_HOME', r'E:\phone-keymapper'))
-    paths = [os.getenv('ADB'), ROOT / 'runtime' / 'adb.exe', reference / 'runtime' / 'adb.exe',
-             r'E:\ADB\platform-tools\adb.exe', shutil.which('adb')]
+    paths = [os.getenv('ADB'), ROOT / 'runtime' / 'adb.exe']
+    for name in ('ANDROID_HOME', 'ANDROID_SDK_ROOT'):
+        if sdk := os.getenv(name):
+            paths.append(Path(sdk) / 'platform-tools' / 'adb.exe')
+    if local := os.getenv('LOCALAPPDATA'):
+        paths.append(Path(local) / 'Android' / 'Sdk' / 'platform-tools' / 'adb.exe')
+    if reference := os.getenv('PHONE_KEYMAPPER_HOME'):
+        paths.append(Path(reference) / 'runtime' / 'adb.exe')
+    paths.append(shutil.which('adb'))
     for path in paths:
         if path and Path(path).is_file():
             return str(path)
-    raise FileNotFoundError('缺少 adb.exe，请放入 desktop/runtime 或设置 ADB')
+    raise FileNotFoundError('缺少 adb.exe，请安装 Android SDK Platform-Tools、放入 desktop/runtime 或设置 ADB')
 
 
 def adb(*args):

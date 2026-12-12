@@ -3,6 +3,7 @@ package dev.wfassistant.mobile;
 import android.content.Context;
 import android.util.AtomicFile;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -16,21 +17,47 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 record SkillMacro(String name, List<Action> actions) {
     enum Kind {
         TAP("触屏点按"), HOLD("触屏长按"), WAIT("等待"),
         GAMEPAD_DOWN("手柄按键按下"), GAMEPAD_UP("手柄按键松开"),
         JOYSTICK_MOVE("推摇杆"), JOYSTICK_CENTER("松开摇杆"),
+        KEYBOARD_DOWN("键盘按下"), KEYBOARD_UP("键盘抬起"),
+        MOUSE_DOWN("鼠标按下"), MOUSE_UP("鼠标抬起"),
         GAMEPAD("手柄按键（定时）"), JOYSTICK("手柄摇杆（定时）");
 
         final String label;
         Kind(String label) { this.label = label; }
 
         boolean isKey() { return this == GAMEPAD || this == GAMEPAD_DOWN || this == GAMEPAD_UP; }
+        boolean isKeyboard() { return this == KEYBOARD_DOWN || this == KEYBOARD_UP; }
+        boolean isMouse() { return this == MOUSE_DOWN || this == MOUSE_UP; }
         boolean isStick() { return this == JOYSTICK || this == JOYSTICK_MOVE || this == JOYSTICK_CENTER; }
-        boolean isRelease() { return this == GAMEPAD_UP || this == JOYSTICK_CENTER; }
-        boolean isInstant() { return this == GAMEPAD_DOWN || this == JOYSTICK_MOVE || isRelease(); }
+        boolean isRelease() { return this == GAMEPAD_UP || this == JOYSTICK_CENTER || this == KEYBOARD_UP || this == MOUSE_UP; }
+        boolean isInstant() { return this == GAMEPAD_DOWN || this == JOYSTICK_MOVE || isKeyboard() || isMouse() || isRelease(); }
+    }
+
+    enum MouseButton {
+        LEFT(MotionEvent.BUTTON_PRIMARY, "左键"), RIGHT(MotionEvent.BUTTON_SECONDARY, "右键"),
+        MIDDLE(MotionEvent.BUTTON_TERTIARY, "中键"), BACK(MotionEvent.BUTTON_BACK, "侧键（后退）"),
+        FORWARD(MotionEvent.BUTTON_FORWARD, "侧键（前进）");
+
+        final int code;
+        private final String label;
+
+        MouseButton(int code, String label) {
+            this.code = code;
+            this.label = label;
+        }
+
+        static MouseButton fromCode(int code) {
+            for (MouseButton button : values()) if (button.code == code) return button;
+            throw new IllegalArgumentException("未知鼠标按钮");
+        }
+
+        @Override public String toString() { return label; }
     }
 
     enum Stick {
@@ -84,6 +111,10 @@ record SkillMacro(String name, List<Action> actions) {
                 throw new IllegalArgumentException("触屏坐标必须在游戏画面内");
             }
             if (kind.isKey() && keyIndex(key) < 0) throw new IllegalArgumentException("未知手柄键");
+            if (kind.isKeyboard() && (key <= KeyEvent.KEYCODE_UNKNOWN || key > KeyEvent.getMaxKeyCode())) {
+                throw new IllegalArgumentException("请输入有效的键盘键名，例如 W、SPACE 或 KEYCODE_SHIFT_LEFT");
+            }
+            if (kind.isMouse()) MouseButton.fromCode(key);
             if (kind.isStick() && (stick == null || (kind != Kind.JOYSTICK_CENTER && direction == null))) {
                 throw new IllegalArgumentException("请选择摇杆和方向");
             }
@@ -102,6 +133,8 @@ record SkillMacro(String name, List<Action> actions) {
                 case GAMEPAD -> GAMEPAD_LABELS[keyIndex(key)] + " · " + duration;
                 case JOYSTICK -> stick.label + direction.label + " · " + duration;
                 case GAMEPAD_DOWN, GAMEPAD_UP -> GAMEPAD_LABELS[keyIndex(key)];
+                case KEYBOARD_DOWN, KEYBOARD_UP -> KeyEvent.keyCodeToString(key).replaceFirst("^KEYCODE_", "");
+                case MOUSE_DOWN, MOUSE_UP -> MouseButton.fromCode(key).toString();
                 case JOYSTICK_MOVE -> stick.label + direction.label;
                 case JOYSTICK_CENTER -> stick.label;
             };
@@ -113,13 +146,18 @@ record SkillMacro(String name, List<Action> actions) {
         actions = List.copyOf(actions);
         if (name.isEmpty() || actions.isEmpty()) throw new IllegalArgumentException("请填写宏名称并添加动作");
         if (actions.stream().allMatch(action -> action.kind() == Kind.WAIT)) {
-            throw new IllegalArgumentException("宏至少需要一个触屏或手柄动作");
+            throw new IllegalArgumentException("宏至少需要一个输入动作");
         }
     }
 
     static int keyIndex(int key) {
         for (int i = 0; i < GAMEPAD_KEYS.length; i++) if (GAMEPAD_KEYS[i] == key) return i;
         return -1;
+    }
+
+    static int keyboardCode(String name) {
+        String symbol = name.trim().toUpperCase(Locale.ROOT);
+        return KeyEvent.keyCodeFromString(symbol.startsWith("KEYCODE_") ? symbol : "KEYCODE_" + symbol);
     }
 
     JSONObject toJson() throws JSONException {
@@ -129,7 +167,9 @@ record SkillMacro(String name, List<Action> actions) {
             if (!action.kind().isInstant()) step.put("ms", action.milliseconds());
             switch (action.kind()) {
                 case TAP, HOLD -> step.put("x", action.x()).put("y", action.y());
-                case GAMEPAD, GAMEPAD_DOWN, GAMEPAD_UP -> step.put("key", KeyEvent.keyCodeToString(action.key()));
+                case GAMEPAD, GAMEPAD_DOWN, GAMEPAD_UP, KEYBOARD_DOWN, KEYBOARD_UP ->
+                        step.put("key", KeyEvent.keyCodeToString(action.key()));
+                case MOUSE_DOWN, MOUSE_UP -> step.put("button", MouseButton.fromCode(action.key()).name());
                 case JOYSTICK, JOYSTICK_MOVE ->
                         step.put("stick", action.stick().name()).put("direction", action.direction().name());
                 case JOYSTICK_CENTER -> step.put("stick", action.stick().name());
@@ -153,6 +193,10 @@ record SkillMacro(String name, List<Action> actions) {
                     case WAIT -> new Action(kind, 0, 0, 0, duration);
                     case GAMEPAD, GAMEPAD_DOWN, GAMEPAD_UP ->
                             new Action(kind, 0, 0, KeyEvent.keyCodeFromString(string(step, "key")), duration);
+                    case KEYBOARD_DOWN, KEYBOARD_UP ->
+                            new Action(kind, 0, 0, keyboardCode(string(step, "key")), duration);
+                    case MOUSE_DOWN, MOUSE_UP ->
+                            new Action(kind, 0, 0, enumValue(step, "button", MouseButton.class).code, duration);
                     case JOYSTICK, JOYSTICK_MOVE, JOYSTICK_CENTER ->
                             new Action(kind, 0, 0, 0, duration, enumValue(step, "stick", Stick.class),
                                     kind == Kind.JOYSTICK_CENTER ? null : enumValue(step, "direction", Direction.class));
