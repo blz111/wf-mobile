@@ -70,8 +70,6 @@ final class GpuPreview {
     volatile int desktopFrameRate = 60;
     private long nextVideoFrameNs;
     private int received, presented;
-    private volatile long totalFrames;
-    long totalFrames() { return totalFrames; }
     private boolean closed;
     private volatile boolean hasFrame;
     private ByteBuffer scanBuffer;
@@ -293,7 +291,6 @@ final class GpuPreview {
             source.getTransformMatrix(matrix);
             hasFrame = true;
             received++;
-            totalFrames++;
             if (videoOutput != EGL14.EGL_NO_SURFACE) {
                 try {
                     presentVideo();

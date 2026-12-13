@@ -1,9 +1,6 @@
-import logging
 import sys
 import threading
 import time
-from logging.handlers import RotatingFileHandler
-from pathlib import Path
 
 from PySide6.QtCore import QEvent, QRectF, QSettings, Qt, QTimer, Signal
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
@@ -12,15 +9,6 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QHBoxLayout, Q
 from .raw_mouse import RawMouseCapture
 from .transport import Session, devices
 from .video_renderer import YuvRenderer, configure_graphics
-
-
-def create_fps_logger(path):
-    logger = logging.Logger('desktop.fps', logging.INFO)
-    handler = RotatingFileHandler(path, maxBytes=2 * 1024 * 1024, backupCount=1,
-                                  encoding='utf-8', delay=True)
-    handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
-    logger.addHandler(handler)
-    return logger
 
 
 VK_ANDROID = {
@@ -115,7 +103,6 @@ class Window(QMainWindow):
         self.frame_lock = threading.Lock()
         self.latest_frame = None
         self.frames_received = 0
-        self.fps_log = create_fps_logger(Path(__file__).with_name('fps.log'))
         self.dx = self.dy = 0
         self.raw_mouse = RawMouseCapture(self.move_mouse)
         self.preview = Preview()
@@ -173,8 +160,6 @@ class Window(QMainWindow):
         self.stats_start = now
         receive_fps, draw_fps = received / seconds, drawn / seconds
         self.fps.setText(f'接收 {receive_fps:.0f} · 绘制 {draw_fps:.0f} FPS')
-        self.fps_log.info('接收=%.2f FPS 绘制=%.2f FPS 间隔=%.3fs 接管=%s',
-                          receive_fps, draw_fps, seconds, '是' if self.captured else '否')
 
     def refresh_devices(self):
         try:
@@ -199,7 +184,7 @@ class Window(QMainWindow):
             self.connect_button.setText('断开')
             self.frame_rate.setEnabled(False)
             self.session = Session(self.device.currentText(), self.receive_frame, self.phone_event.emit,
-                                   self.fps_log, frame_rate=self.frame_rate.currentData())
+                                   frame_rate=self.frame_rate.currentData())
             self.session.start()
 
     def receive_frame(self, frame):
@@ -218,7 +203,6 @@ class Window(QMainWindow):
             self.stats_start = time.monotonic()
             self.stats_timer.start()
             _, width, height = value
-            self.fps_log.info('已连接 %dx%d 目标=%d FPS', width, height, self.frame_rate.currentData())
             self.status.setText(f'已连接虚拟屏 · {width} × {height} · F10 接管键鼠')
         elif event == 'capture':
             start, accepted = value
@@ -241,8 +225,6 @@ class Window(QMainWindow):
                     self.requested = False
                     self.status.setText('手机端未能接管，请确认游戏预览已打开')
         elif event == 'closed':
-            if self.connected:
-                self.fps_log.info('已断开')
             self.stats_timer.stop()
             self.fps.clear()
             self.connected = False

@@ -124,7 +124,6 @@ final class DesktopVideo implements AutoCloseable {
                 format.setInteger(QTI_LOW_LATENCY, 1);
             }
         }
-        Log.i("WarframeDesktop", "Starting " + encoder.getName() + " with " + format);
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         Surface surface = encoder.createInputSurface();
         try {
@@ -145,14 +144,9 @@ final class DesktopVideo implements AutoCloseable {
             var info = new MediaCodec.BufferInfo();
             byte[] configuration = null;
             boolean configurationSent = false;
-            long start = System.nanoTime(), previousInput = renderer.totalFrames();
-            long previousEncoded = 0, maxGap = 0, maxGapPts = 0, lastPts = 0;
-            int encoded = 0, maxQueue = 0;
-            long maxDelayUs = 0;
             while (!closed && connected.get()) {
                 int index = encoder.dequeueOutputBuffer(info, 100_000);
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    Log.i("WarframeDesktop", "Encoder output: " + encoder.getOutputFormat());
                     configuration = codecConfiguration(encoder.getOutputFormat());
                     configurationSent = false;
                 } else if (index >= 0) {
@@ -177,31 +171,7 @@ final class DesktopVideo implements AutoCloseable {
                             configurationSent = true;
                         }
                         offer(packets, new Packet(info.presentationTimeUs, data));
-                        long now = System.nanoTime();
-                        lastPts = info.presentationTimeUs;
-                        maxDelayUs = Math.max(maxDelayUs, now / 1000 - lastPts);
-                        if (previousEncoded != 0 && now - previousEncoded > maxGap) {
-                            maxGap = now - previousEncoded;
-                            maxGapPts = lastPts;
-                        }
-                        previousEncoded = now;
-                        encoded++;
-                        maxQueue = Math.max(maxQueue, packets.size());
                     }
-                }
-                long now = System.nanoTime();
-                if (now - start >= 1_000_000_000L) {
-                    long input = renderer.totalFrames();
-                    double seconds = (now - start) / 1_000_000_000.0;
-                    Log.i("WFVideoStats", "虚拟屏=" + Math.round((input - previousInput) / seconds)
-                            + " 编码=" + Math.round(encoded / seconds) + " 最长编码间隔us=" + maxGap / 1000
-                            + " 对应PTS=" + maxGapPts + " 末帧PTS=" + lastPts + " 最大发送队列=" + maxQueue
-                            + " 提交到取帧最长us=" + maxDelayUs);
-                    start = now;
-                    previousInput = input;
-                    encoded = maxQueue = 0;
-                    maxGap = maxGapPts = 0;
-                    maxDelayUs = 0;
                 }
             }
         } finally {
