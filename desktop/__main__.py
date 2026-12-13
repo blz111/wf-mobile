@@ -1,13 +1,26 @@
+import logging
 import sys
 import threading
+import time
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
-from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QRectF, QSettings, Qt, QTimer, Signal
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget
 
 from .raw_mouse import RawMouseCapture
 from .transport import Session, devices
 from .video_renderer import YuvRenderer, configure_graphics
+
+
+def create_fps_logger(path):
+    logger = logging.Logger('desktop.fps', logging.INFO)
+    handler = RotatingFileHandler(path, maxBytes=2 * 1024 * 1024, backupCount=1,
+                                  encoding='utf-8', delay=True)
+    handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
+    logger.addHandler(handler)
+    return logger
 
 
 VK_ANDROID = {
@@ -50,6 +63,7 @@ class Preview(QOpenGLWidget):
         self.frame = None
         self.renderer = None
         self.failed = False
+        self.frames_drawn = 0
 
     def initializeGL(self):
         try:
@@ -71,7 +85,10 @@ class Preview(QOpenGLWidget):
         width, height = self.frame.width * scale, self.frame.height * scale
         rect = QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height)
         try:
+            new_frame = self.frame is not self.renderer.uploaded_frame
             self.renderer.draw(self.frame, rect, self.height(), ratio)
+            if new_frame:
+                self.frames_drawn += 1
         except Exception as error:
             self.failed = True
             self.render_error.emit(str(error))
@@ -97,12 +114,23 @@ class Window(QMainWindow):
         self.releasing = False
         self.frame_lock = threading.Lock()
         self.latest_frame = None
+        self.frames_received = 0
+        self.fps_log = create_fps_logger(Path(__file__).with_name('fps.log'))
         self.dx = self.dy = 0
         self.raw_mouse = RawMouseCapture(self.move_mouse)
         self.preview = Preview()
         self.raw_mode = QCheckBox('原始鼠标输入')
         self.raw_mode.setToolTip('高回报率鼠标转视角卡顿时取消勾选。下次接管生效。')
         self.device = QComboBox()
+        self.settings = QSettings('wf-mobile', 'desktop')
+        self.frame_rate = QComboBox()
+        self.frame_rate.addItem('60 帧', 60)
+        self.frame_rate.addItem('30 帧', 30)
+        if str(self.settings.value('frameRate', 60)) == '30':
+            self.frame_rate.setCurrentIndex(1)
+        self.frame_rate.currentIndexChanged.connect(
+            lambda: self.settings.setValue('frameRate', self.frame_rate.currentData()))
+        self.frame_rate.setToolTip('断开后可切换投屏帧率。游戏帧率请在游戏内设置。')
         refresh = QPushButton('刷新设备')
         refresh.clicked.connect(self.refresh_devices)
         self.connect_button = QPushButton('连接')
@@ -113,10 +141,13 @@ class Window(QMainWindow):
         self.status = QLabel('请用 USB 连接手机，并在虚空中继中启动游戏。')
         self.status.setWordWrap(True)
         controls = QHBoxLayout()
-        for widget in (QLabel('USB 设备'), self.device, refresh, self.connect_button, self.capture_button):
+        for widget in (QLabel('USB 设备'), self.device, refresh, QLabel('投屏'), self.frame_rate,
+                       self.connect_button, self.capture_button):
             controls.addWidget(widget)
         controls.addWidget(self.raw_mode)
         controls.addStretch()
+        self.fps = QLabel()
+        controls.addWidget(self.fps)
         body = QWidget()
         layout = QVBoxLayout(body)
         layout.addLayout(controls)
@@ -127,10 +158,23 @@ class Window(QMainWindow):
         self.frame_available.connect(self.present_latest_frame, Qt.ConnectionType.QueuedConnection)
         self.preview.render_error.connect(lambda message: self.status.setText('预览绘制失败 · ' + message))
         QApplication.instance().installEventFilter(self)
-        self.timer = QTimer(self, interval=8)
+        self.timer = QTimer(self, interval=4, timerType=Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self.update_preview)
-        self.timer.start()
+        self.stats_timer = QTimer(self, interval=1000)
+        self.stats_timer.timeout.connect(self.update_stats)
         self.refresh_devices()
+
+    def update_stats(self):
+        now = time.monotonic()
+        seconds = now - self.stats_start
+        with self.frame_lock:
+            received, self.frames_received = self.frames_received, 0
+        drawn, self.preview.frames_drawn = self.preview.frames_drawn, 0
+        self.stats_start = now
+        receive_fps, draw_fps = received / seconds, drawn / seconds
+        self.fps.setText(f'接收 {receive_fps:.0f} · 绘制 {draw_fps:.0f} FPS')
+        self.fps_log.info('接收=%.2f FPS 绘制=%.2f FPS 间隔=%.3fs 接管=%s',
+                          receive_fps, draw_fps, seconds, '是' if self.captured else '否')
 
     def refresh_devices(self):
         try:
@@ -151,14 +195,18 @@ class Window(QMainWindow):
             self.session.stop()
         elif self.device.currentText():
             self.status.setText('正在连接虚拟屏…')
+            self.frames_received = self.preview.frames_drawn = 0
             self.connect_button.setText('断开')
-            self.session = Session(self.device.currentText(), self.receive_frame, self.phone_event.emit)
+            self.frame_rate.setEnabled(False)
+            self.session = Session(self.device.currentText(), self.receive_frame, self.phone_event.emit,
+                                   self.fps_log, frame_rate=self.frame_rate.currentData())
             self.session.start()
 
     def receive_frame(self, frame):
         if frame.format.name not in ('yuv420p', 'yuvj420p'):
             frame = frame.reformat(format='yuv420p')
         with self.frame_lock:
+            self.frames_received += 1
             notify = self.latest_frame is None
             self.latest_frame = frame
         if notify:
@@ -167,7 +215,10 @@ class Window(QMainWindow):
     def handle_phone_event(self, event, value):
         if event == 'ready':
             self.connected = True
+            self.stats_start = time.monotonic()
+            self.stats_timer.start()
             _, width, height = value
+            self.fps_log.info('已连接 %dx%d 目标=%d FPS', width, height, self.frame_rate.currentData())
             self.status.setText(f'已连接虚拟屏 · {width} × {height} · F10 接管键鼠')
         elif event == 'capture':
             start, accepted = value
@@ -177,6 +228,8 @@ class Window(QMainWindow):
                 try:
                     self.raw_mouse.start(int(self.winId()), raw=self.raw_mode.isChecked())
                     self.captured = True
+                    if self.raw_mouse.registered:
+                        self.timer.start()
                     self.status.setText('正在转发键鼠 · 若仍显示触屏按钮，轻按 W · F10 释放')
                 except Exception as error:
                     self.release_capture()
@@ -188,11 +241,16 @@ class Window(QMainWindow):
                     self.requested = False
                     self.status.setText('手机端未能接管，请确认游戏预览已打开')
         elif event == 'closed':
+            if self.connected:
+                self.fps_log.info('已断开')
+            self.stats_timer.stop()
+            self.fps.clear()
             self.connected = False
             self.release_capture()
             self.releasing = False
             self.session = None
             self.connect_button.setText('连接')
+            self.frame_rate.setEnabled(True)
             with self.frame_lock:
                 self.latest_frame = None
             self.preview.frame = None
@@ -216,6 +274,7 @@ class Window(QMainWindow):
 
     def release_capture(self):
         self.captured = False
+        self.timer.stop()
         self.raw_mouse.stop()
         if self.requested and self.session is not None:
             self.session.send(b'E')
@@ -254,6 +313,9 @@ class Window(QMainWindow):
         kind = event.type()
         if kind == QEvent.Type.WindowDeactivate and watched is self:
             self.release_capture()
+        if kind not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease, QEvent.Type.MouseButtonPress,
+                        QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseButtonRelease, QEvent.Type.Wheel):
+            return False
         if not self.isActiveWindow():
             return False
         if kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):

@@ -124,7 +124,7 @@ class RawMouseCapture(QAbstractNativeEventFilter):
             QApplication.setOverrideCursor(QCursor(Qt.CursorShape.BlankCursor))
             self.hidden = True
             self.active = True
-            if not raw:
+            if not self.registered:
                 self.stopping.clear()
                 self.sampler = threading.Thread(target=self._sample, args=(hwnd,), daemon=True)
                 self.sampler.start()
@@ -134,8 +134,10 @@ class RawMouseCapture(QAbstractNativeEventFilter):
 
     def _sample(self, hwnd):
         # WM_TIMER can be delayed by mouse traffic and painting. Never touch Qt here.
-        while not self.stopping.wait(.008):
-            if self.api.GetForegroundWindow() != hwnd:
+        # Python 3.11+ uses a high-resolution waitable timer for sleep on Windows.
+        while not self.stopping.is_set():
+            time.sleep(.004)
+            if self.stopping.is_set() or self.api.GetForegroundWindow() != hwnd:
                 return
             self.poll_position()
 

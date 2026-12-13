@@ -28,6 +28,7 @@ signing.properties
 /captures/
 /screenshots/
 *.log
+/desktop/fps.log.1
 *.hprof
 /desktop/__pycache__/
 /desktop/.venv/

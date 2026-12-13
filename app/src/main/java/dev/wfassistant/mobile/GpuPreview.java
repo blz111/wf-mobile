@@ -67,8 +67,11 @@ final class GpuPreview {
     private int program, position, uv, textureMatrix;
     private int outputWidth, outputHeight;
     private long frameTimestamp, statsStart;
-    private long lastVideoFrame;
+    volatile int desktopFrameRate = 60;
+    private long nextVideoFrameNs;
     private int received, presented;
+    private volatile long totalFrames;
+    long totalFrames() { return totalFrames; }
     private boolean closed;
     private volatile boolean hasFrame;
     private ByteBuffer scanBuffer;
@@ -119,7 +122,7 @@ final class GpuPreview {
             videoOutput = EGL14.eglCreateWindowSurface(display, config, surface, new int[]{EGL14.EGL_NONE}, 0);
             require(videoOutput != EGL14.EGL_NO_SURFACE, "连接桌面视频编码器");
             encoderSurface = surface;
-            lastVideoFrame = 0;
+            nextVideoFrameNs = 0;
             current(videoOutput);
             EGL14.eglSwapInterval(display, 0);
             if (hasFrame) presentVideo();
@@ -290,7 +293,7 @@ final class GpuPreview {
             source.getTransformMatrix(matrix);
             hasFrame = true;
             received++;
-            if (output != EGL14.EGL_NO_SURFACE) present();
+            totalFrames++;
             if (videoOutput != EGL14.EGL_NO_SURFACE) {
                 try {
                     presentVideo();
@@ -298,6 +301,10 @@ final class GpuPreview {
                     Log.w(TAG, "Desktop video output failed", error);
                     detachEncoder();
                 }
+            }
+            if (output != EGL14.EGL_NO_SURFACE) {
+                current(output);
+                present();
             }
             long now = System.nanoTime();
             if (statsStart == 0) statsStart = now;
@@ -325,13 +332,18 @@ final class GpuPreview {
     }
 
     private void presentVideo() {
-        long now = System.nanoTime();
-        if (now - lastVideoFrame < 15_000_000L) return;
+        if (desktopFrameRate == 30) {
+            // Advance a fixed deadline so slightly early callbacks don't halve the rate.
+            long now = System.nanoTime();
+            long interval = 1_000_000_000L / 30;
+            if (now + 3_000_000L < nextVideoFrameNs) return;
+            if (now - nextVideoFrameNs >= interval) nextVideoFrameNs = now;
+            nextVideoFrameNs += interval;
+        }
         current(videoOutput);
         draw(width, height);
-        require(EGLExt.eglPresentationTimeANDROID(display, videoOutput, now), "设置桌面视频时间");
+        require(EGLExt.eglPresentationTimeANDROID(display, videoOutput, System.nanoTime()), "设置桌面视频时间");
         require(EGL14.eglSwapBuffers(display, videoOutput), "提交桌面视频帧");
-        lastVideoFrame = now;
     }
 
     private void detachEncoder() {

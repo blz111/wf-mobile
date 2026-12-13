@@ -1,6 +1,7 @@
 package dev.wfassistant.mobile;
 
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -42,6 +43,7 @@ final class MacroEditor {
 
     private final Context context;
     private final PointPicker pointPicker;
+    private final Runnable chooseImportFile;
     private final IntConsumer onSaved, onDeleted;
     private final Button picker, saveButton, exportButton, deleteButton;
     private final TextView actionCount;
@@ -52,7 +54,8 @@ final class MacroEditor {
     private int editing = -1;
     private final boolean loadFailed;
 
-    MacroEditor(LinearLayout panel, PointPicker pointPicker, IntConsumer onSaved, IntConsumer onDeleted) {
+    MacroEditor(LinearLayout panel, PointPicker pointPicker, Runnable chooseImportFile,
+                IntConsumer onSaved, IntConsumer onDeleted) {
         context = panel.getContext();
         dark = Screen.dark(context);
         DashboardPalette palette = new DashboardPalette(dark);
@@ -64,6 +67,7 @@ final class MacroEditor {
         SURFACE = palette.getBackground();
         CARD = palette.getSurface();
         this.pointPicker = pointPicker;
+        this.chooseImportFile = chooseImportFile;
         this.onSaved = onSaved;
         this.onDeleted = onDeleted;
         String loadError = null;
@@ -337,7 +341,7 @@ final class MacroEditor {
         LinearLayout form = new LinearLayout(context);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(20), dp(6), dp(20), 0);
-        TextView hint = text("可粘贴单个宏对象，或包含多个宏的数组。", 14, SECONDARY, false);
+        TextView hint = text("可选择 JSON 文件，也可以粘贴宏 JSON。", 14, SECONDARY, false);
         form.addView(hint);
         EditText json = new EditText(context);
         json.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -354,6 +358,15 @@ final class MacroEditor {
         form.addView(json, spaced(-1, -2, 10));
         AlertDialog dialog = new AlertDialog.Builder(context).setTitle("导入 JSON").setView(form)
                 .setNeutralButton("粘贴", null).setNegativeButton("取消", null).setPositiveButton("导入", null).create();
+        Button fileButton = button("从文件选择", TINT, ACCENT, () -> {
+            try {
+                chooseImportFile.run();
+                dialog.dismiss();
+            } catch (ActivityNotFoundException error) {
+                toast("找不到系统文件选择器");
+            }
+        });
+        form.addView(fileButton, 1, spaced(-1, dp(48), 10));
         dialog.setOnShowListener(ignored -> {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> {
                 ClipboardManager clipboard = context.getSystemService(ClipboardManager.class);
@@ -379,6 +392,15 @@ final class MacroEditor {
             });
         });
         dialog.show();
+    }
+
+    void importFile(List<SkillMacro> imported) {
+        try {
+            if (loadFailed) throw new IllegalStateException("宏库加载失败");
+            importMacros(imported);
+        } catch (Exception error) {
+            toast("导入失败 · " + error.getMessage());
+        }
     }
 
     private void importMacros(List<SkillMacro> imported) throws Exception {

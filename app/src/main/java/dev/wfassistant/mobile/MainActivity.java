@@ -50,9 +50,13 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.activity.ComponentActivity;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -67,6 +71,7 @@ import static dev.wfassistant.mobile.ComposeDashboard.TASK_PAGE;
 
 public final class MainActivity extends ComponentActivity {
     private static final int REQUEST_NOTIFICATIONS = 1;
+    private static final int MAX_MACRO_FILE_BYTES = 4 * 1024 * 1024;
     private static final int TASK_TAB = 0, MACRO_TAB = 1, TAKEOVER_TAB = 2, LOG_TAB = 3;
     private static final int RELIC_SETTINGS = 0, MACRO_SETTINGS = 1, PAUSE_SETTINGS = 2, OXYGEN_SETTINGS = 3;
     private int ink, accent, pale, surface, background, onAccent;
@@ -75,6 +80,9 @@ public final class MainActivity extends ComponentActivity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService statusWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService screenshotWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService macroFileWorker = Executors.newSingleThreadExecutor();
+    private final ActivityResultLauncher<String> macroFilePicker =
+            registerForActivityResult(new ActivityResultContracts.GetContent(), this::readMacroFile);
     private GameConnection gameConnection;
     private TaskHistory taskHistory;
     private ISurvivalSession session;
@@ -141,6 +149,25 @@ public final class MainActivity extends ComponentActivity {
         gameConnection.attach(connectionListener);
     }
 
+    private void readMacroFile(Uri uri) {
+        if (uri == null) return;
+        macroFileWorker.execute(() -> {
+            try (InputStream input = getContentResolver().openInputStream(uri)) {
+                if (input == null) throw new IOException("无法打开所选文件");
+                byte[] bytes = input.readNBytes(MAX_MACRO_FILE_BYTES + 1);
+                if (bytes.length > MAX_MACRO_FILE_BYTES) throw new IOException("JSON 文件不能超过 4 MB");
+                List<SkillMacro> imported = SkillMacro.parseImport(new String(bytes, StandardCharsets.UTF_8));
+                ui.post(() -> {
+                    if (!isDestroyed()) macroEditor.importFile(imported);
+                });
+            } catch (Exception error) {
+                ui.post(() -> {
+                    if (!isDestroyed()) Toast.makeText(this, "导入失败 · " + error.getMessage(), Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putInt("page", page);
@@ -187,6 +214,7 @@ public final class MainActivity extends ComponentActivity {
         previewSurface = null;
         statusWorker.shutdownNow();
         screenshotWorker.shutdown();
+        macroFileWorker.shutdownNow();
         super.onDestroy();
     }
 
@@ -443,7 +471,8 @@ public final class MainActivity extends ComponentActivity {
         Screen.text(oxygenSettings, "连续两次读数低于该值时暂停");
         selectTask(RELIC_SETTINGS);
 
-        macroEditor = new MacroEditor(panels[MACRO_TAB], this::pickPoint, this::refreshMacroPicker, this::macroDeleted);
+        macroEditor = new MacroEditor(panels[MACRO_TAB], this::pickPoint, () -> macroFilePicker.launch("*/*"),
+                this::refreshMacroPicker, this::macroDeleted);
         refreshMacroPicker(getPreferences(MODE_PRIVATE).getInt("selected_macro", 0));
         macroPicker.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {

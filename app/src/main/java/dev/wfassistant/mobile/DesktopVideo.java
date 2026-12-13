@@ -6,6 +6,7 @@ import android.media.MediaFormat;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.PowerManager;
+import android.os.Process;
 import android.util.Log;
 import android.view.Surface;
 
@@ -22,6 +23,7 @@ final class DesktopVideo implements AutoCloseable {
     private static final String SOCKET = "wf-mobile-video-v1";
     private static final int MAGIC = 0x57465631; // WFV1
     private static final int BIT_RATE = 8_000_000;
+    private static final String QTI_LOW_LATENCY = "vendor.qti-ext-enc-low-latency.enable";
     private final GpuPreview renderer;
     private final PowerManager power;
     private final LocalServerSocket server;
@@ -39,6 +41,11 @@ final class DesktopVideo implements AutoCloseable {
     }
 
     private void listen() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+        } catch (SecurityException error) {
+            Log.w("WarframeDesktop", "Using default encoder drain priority", error);
+        }
         while (!closed) {
             try (LocalSocket client = server.accept()) {
                 synchronized (this) {
@@ -62,35 +69,70 @@ final class DesktopVideo implements AutoCloseable {
         output.writeInt(width);
         output.writeInt(height);
         output.flush();
-        MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
-        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-        format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
         PowerManager.WakeLock wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WarframeSurvival:DesktopVideo");
         wakeLock.acquire();
         try {
+            int frameRate = renderer.desktopFrameRate;
             MediaCodec encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            Surface surface;
             try {
-                encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-                Surface surface = encoder.createInputSurface();
-                try {
-                    encoder.start();
-                    renderer.attachEncoder(surface);
-                    stream(output, encoder);
-                } finally {
-                    try {
-                        renderer.detachEncoder(surface);
-                    } finally {
-                        surface.release();
-                    }
-                }
-            } finally {
+                surface = startEncoder(encoder, frameRate, true);
+            } catch (RuntimeException error) {
                 encoder.release();
+                Log.w("WarframeDesktop", "Low latency setup failed, retrying standard AVC", error);
+                encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+                try {
+                    surface = startEncoder(encoder, frameRate, false);
+                } catch (RuntimeException failure) {
+                    encoder.release();
+                    throw failure;
+                }
+            }
+            try {
+                renderer.attachEncoder(surface);
+                stream(output, encoder);
+            } finally {
+                try {
+                    renderer.detachEncoder(surface);
+                } finally {
+                    surface.release();
+                    encoder.release();
+                }
             }
         } finally {
             wakeLock.release();
+        }
+    }
+
+    private static Surface startEncoder(MediaCodec encoder, int frameRate, boolean lowLatency) {
+        MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,
+                VirtualGameSession.WIDTH, VirtualGameSession.HEIGHT);
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate);
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+        if (lowLatency) {
+            format.setInteger(MediaFormat.KEY_PRIORITY, 0);
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, frameRate);
+            format.setInteger(MediaFormat.KEY_LATENCY, 0);
+            var capabilities = encoder.getCodecInfo().getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            if (capabilities.getEncoderCapabilities().isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)) {
+                format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+            }
+            if (encoder.getSupportedVendorParameters().contains(QTI_LOW_LATENCY)) {
+                format.setInteger(QTI_LOW_LATENCY, 1);
+            }
+        }
+        Log.i("WarframeDesktop", "Starting " + encoder.getName() + " with " + format);
+        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        Surface surface = encoder.createInputSurface();
+        try {
+            encoder.start();
+            return surface;
+        } catch (RuntimeException error) {
+            surface.release();
+            throw error;
         }
     }
 
@@ -103,9 +145,14 @@ final class DesktopVideo implements AutoCloseable {
             var info = new MediaCodec.BufferInfo();
             byte[] configuration = null;
             boolean configurationSent = false;
+            long start = System.nanoTime(), previousInput = renderer.totalFrames();
+            long previousEncoded = 0, maxGap = 0, maxGapPts = 0, lastPts = 0;
+            int encoded = 0, maxQueue = 0;
+            long maxDelayUs = 0;
             while (!closed && connected.get()) {
                 int index = encoder.dequeueOutputBuffer(info, 100_000);
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    Log.i("WarframeDesktop", "Encoder output: " + encoder.getOutputFormat());
                     configuration = codecConfiguration(encoder.getOutputFormat());
                     configurationSent = false;
                 } else if (index >= 0) {
@@ -130,7 +177,31 @@ final class DesktopVideo implements AutoCloseable {
                             configurationSent = true;
                         }
                         offer(packets, new Packet(info.presentationTimeUs, data));
+                        long now = System.nanoTime();
+                        lastPts = info.presentationTimeUs;
+                        maxDelayUs = Math.max(maxDelayUs, now / 1000 - lastPts);
+                        if (previousEncoded != 0 && now - previousEncoded > maxGap) {
+                            maxGap = now - previousEncoded;
+                            maxGapPts = lastPts;
+                        }
+                        previousEncoded = now;
+                        encoded++;
+                        maxQueue = Math.max(maxQueue, packets.size());
                     }
+                }
+                long now = System.nanoTime();
+                if (now - start >= 1_000_000_000L) {
+                    long input = renderer.totalFrames();
+                    double seconds = (now - start) / 1_000_000_000.0;
+                    Log.i("WFVideoStats", "虚拟屏=" + Math.round((input - previousInput) / seconds)
+                            + " 编码=" + Math.round(encoded / seconds) + " 最长编码间隔us=" + maxGap / 1000
+                            + " 对应PTS=" + maxGapPts + " 末帧PTS=" + lastPts + " 最大发送队列=" + maxQueue
+                            + " 提交到取帧最长us=" + maxDelayUs);
+                    start = now;
+                    previousInput = input;
+                    encoded = maxQueue = 0;
+                    maxGap = maxGapPts = 0;
+                    maxDelayUs = 0;
                 }
             }
         } finally {

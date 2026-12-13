@@ -337,7 +337,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         logEvent("虚拟屏已启用窗口白名单");
         VirtualGameDisplay desktopDisplay = virtualGameDisplay;
         try {
-            desktopControl = new DesktopControl(desktopDisplay, gameUid, enabled -> requestOnWorker(() -> {
+            desktopControl = new DesktopControl(desktopDisplay, gameUid, renderer, enabled -> requestOnWorker(() -> {
                 if (virtualGameDisplay != desktopDisplay || desktopControl == null) return false;
                 if (enabled ? manualTakeover : !desktopTakeover) return false;
                 if (!changeManualTakeover(enabled)) return false;

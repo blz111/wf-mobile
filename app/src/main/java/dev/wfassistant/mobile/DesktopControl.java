@@ -4,6 +4,7 @@ import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.util.Log;
 
+import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -13,14 +14,16 @@ final class DesktopControl implements AutoCloseable {
     private static final String SOCKET = "wf-mobile-desktop-v1";
     private static final int HANDSHAKE = 0x57464d31; // WFM1
     private final VirtualGameDisplay display;
+    private final GpuPreview renderer;
     private final int gameUid;
     private final LocalServerSocket server;
     private final Predicate<Boolean> takeover;
     private volatile boolean closed;
     private LocalSocket connection;
 
-    DesktopControl(VirtualGameDisplay display, int gameUid, Predicate<Boolean> takeover) throws IOException {
+    DesktopControl(VirtualGameDisplay display, int gameUid, GpuPreview renderer, Predicate<Boolean> takeover) throws IOException {
         this.display = display;
+        this.renderer = renderer;
         this.gameUid = gameUid;
         this.takeover = takeover;
         server = new LocalServerSocket(SOCKET);
@@ -49,7 +52,7 @@ final class DesktopControl implements AutoCloseable {
 
     private void serve(LocalSocket client) throws Exception {
         client.setSoTimeout(6_000);
-        var reader = new DataInputStream(client.getInputStream());
+        var reader = new DataInputStream(new BufferedInputStream(client.getInputStream()));
         var writer = new DataOutputStream(client.getOutputStream());
         writer.writeInt(HANDSHAKE);
         writer.writeInt(display.display().getDisplay().getDisplayId());
@@ -76,10 +79,17 @@ final class DesktopControl implements AutoCloseable {
                     writer.writeBoolean(true);
                 } else if (command != 'P') {
                     int first = reader.readInt(), second = reader.readInt();
-                    if (input != null) input.send(command, first, second);
+                    if (command == 'F') {
+                        boolean valid = first == 30 || first == 60;
+                        if (valid) renderer.desktopFrameRate = first;
+                        writer.writeBoolean(valid);
+                    } else if (input != null) {
+                        input.send(command, first, second);
+                    }
                 }
             }
         } finally {
+            renderer.desktopFrameRate = 60;
             if (input != null) stopInput(input);
         }
     }

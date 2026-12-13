@@ -15,4 +15,10 @@ if defined WF_DESKTOP_PYTHON (
 )
 set "exit_code=%errorlevel%"
 popd
+if not "%exit_code%"=="0" (
+    echo.
+    echo Windows client exited with code %exit_code%.
+    echo For Python and dependency setup, see desktop\README.md.
+    pause
+)
 exit /b %exit_code%
