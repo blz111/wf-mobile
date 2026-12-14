@@ -2,6 +2,9 @@ package dev.wfassistant.mobile;
 
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 
 import java.io.BufferedInputStream;
@@ -81,7 +84,10 @@ final class DesktopControl implements AutoCloseable {
                     int first = reader.readInt(), second = reader.readInt();
                     if (command == 'F') {
                         boolean valid = first == 30 || first == 60;
-                        if (valid) renderer.desktopFrameRate = first;
+                        if (valid) {
+                            renderer.desktopFrameRate = first;
+                            renderer.directRequested = second == 1;
+                        }
                         writer.writeBoolean(valid);
                     } else if (input != null) {
                         input.send(command, first, second);
@@ -89,6 +95,7 @@ final class DesktopControl implements AutoCloseable {
                 }
             }
         } finally {
+            renderer.directRequested = false;
             renderer.desktopFrameRate = 60;
             if (input != null) stopInput(input);
         }
@@ -109,8 +116,18 @@ final class DesktopControl implements AutoCloseable {
         } catch (IOException error) {
             Log.w("WarframeDesktop", "Could not close desktop client", error);
         }
+        closeListener(server);
+    }
+
+    static void closeListener(LocalServerSocket listener) {
+        // A blocked accept() can keep the abstract socket bound after close().
         try {
-            server.close();
+            Os.shutdown(listener.getFileDescriptor(), OsConstants.SHUT_RDWR);
+        } catch (ErrnoException error) {
+            Log.w("WarframeDesktop", "Could not wake desktop listener", error);
+        }
+        try {
+            listener.close();
         } catch (IOException error) {
             Log.w("WarframeDesktop", "Could not close desktop listener", error);
         }

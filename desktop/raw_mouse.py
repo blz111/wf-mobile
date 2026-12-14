@@ -60,13 +60,42 @@ def windows_api():
     api.ClientToScreen.restype = wintypes.BOOL
     api.ClipCursor.argtypes = [ctypes.POINTER(wintypes.RECT)]
     api.ClipCursor.restype = wintypes.BOOL
+    api.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                    wintypes.DWORD, *([ctypes.c_int] * 4), wintypes.HWND,
+                                    wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p]
+    api.CreateWindowExW.restype = wintypes.HWND
+    api.DestroyWindow.argtypes = [wintypes.HWND]
+    api.GetRawInputBuffer.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.UINT), wintypes.UINT]
+    api.GetRawInputBuffer.restype = wintypes.UINT
+    api.MsgWaitForMultipleObjectsEx.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+                                                wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+    api.MsgWaitForMultipleObjectsEx.restype = wintypes.DWORD
     return api
 
 
+def buffered_delta(buffer, count):
+    # NEXTRAWINPUTBLOCK aligns each variable-length record to a native word.
+    header_size = ctypes.sizeof(RawInputHeader)
+    offset = dx = dy = 0
+    for _ in range(count):
+        header = RawInputHeader.from_buffer(buffer, offset)
+        end = offset + header.size
+        if header.size < header_size or end > len(buffer):
+            raise ValueError('鼠标输入包长度异常')
+        if header.kind == 0 and header.size >= header_size + ctypes.sizeof(RawMouse):
+            mouse = RawMouse.from_buffer(buffer, offset + header_size)
+            if not mouse.flags & 1:
+                dx += mouse.dx
+                dy += mouse.dy
+        offset = (end + 7) & ~7
+    return dx, dy
+
+
 class RawMouseCapture(QAbstractNativeEventFilter):
-    def __init__(self, on_motion, api=None):
+    def __init__(self, on_motion, on_error, api=None):
         super().__init__()
         self.on_motion = on_motion
+        self.on_error = on_error
         self.api = api
         self.sampler = None
         self.stopping = threading.Event()
@@ -86,18 +115,18 @@ class RawMouseCapture(QAbstractNativeEventFilter):
             raise OSError(ctypes.get_last_error(), '无法注册鼠标原始输入')
         self.registered = True
 
-    def start(self, hwnd, raw=True):
+    def start(self, hwnd, mode):
         if self.active:
             return
         if self.api is None:
             self.api = windows_api()
         try:
-            try:
-                if raw:
+            if mode == 'raw':
+                try:
                     self.register(hwnd)
-            except OSError:
-                # Cursor polling still works when Windows cannot register Raw Input.
-                pass
+                except OSError:
+                    # Keep the original cursor fallback if registration fails.
+                    pass
             position = wintypes.POINT()
             if not self.api.GetCursorPos(ctypes.byref(position)):
                 raise OSError(ctypes.get_last_error(), '无法读取鼠标位置')
@@ -111,6 +140,9 @@ class RawMouseCapture(QAbstractNativeEventFilter):
             # Leave room for cursor movement when the device supplies no relative Raw Input.
             dx = min(240, max(0, (area.right - area.left - 1) // 2))
             dy = min(240, max(0, (area.bottom - area.top - 1) // 2))
+            if mode == 'event':
+                # Relative input doesn't require cursor warping or a polling fallback.
+                dx = dy = 0
             bounds = wintypes.RECT(center.x - dx, center.y - dy, center.x + dx + 1, center.y + dy + 1)
             if not self.api.ClipCursor(ctypes.byref(bounds)):
                 raise OSError(ctypes.get_last_error(), '无法锁定鼠标')
@@ -126,11 +158,60 @@ class RawMouseCapture(QAbstractNativeEventFilter):
             self.active = True
             if not self.registered:
                 self.stopping.clear()
-                self.sampler = threading.Thread(target=self._sample, args=(hwnd,), daemon=True)
+                if mode == 'event':
+                    self.start_error = None
+                    ready = threading.Event()
+                    self.sampler = threading.Thread(target=self._events, args=(hwnd, ready),
+                                                    name='wf-mouse-events', daemon=True)
+                else:
+                    self.sampler = threading.Thread(target=self._sample, args=(hwnd,), daemon=True)
                 self.sampler.start()
+                if mode == 'event':
+                    ready.wait()
+                    if self.start_error:
+                        raise self.start_error
         except Exception:
             self.stop()
             raise
+
+    def _events(self, hwnd, ready):
+        api = self.api
+        window = None
+        try:
+            if ctypes.sizeof(ctypes.c_void_p) != 8:
+                raise RuntimeError('低延迟模式需要 64 位 Python')
+            # HWND_MESSAGE on this thread keeps WM_INPUT out of the Qt event loop.
+            window = api.CreateWindowExW(0, 'STATIC', None, 0, 0, 0, 0, 0, -3, None, None, None)
+            if not window:
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.register(window)
+            buffer = ctypes.create_string_buffer(32768)
+            size = wintypes.UINT()
+            ready.set()
+            while not self.stopping.is_set():
+                # QS_RAWINPUT, MWMO_INPUTAVAILABLE. Timeout only checks for shutdown.
+                result = api.MsgWaitForMultipleObjectsEx(0, None, 25, 0x0400, 4)
+                if result == 258:  # WAIT_TIMEOUT
+                    continue
+                if result == 0xffffffff:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                size.value = len(buffer)
+                count = api.GetRawInputBuffer(buffer, ctypes.byref(size), ctypes.sizeof(RawInputHeader))
+                if count == 0xffffffff:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                dx, dy = buffered_delta(buffer, count)
+                if (dx or dy) and not self.stopping.is_set() and api.GetForegroundWindow() == hwnd:
+                    self.on_motion(dx, dy)
+        except Exception as error:
+            if not ready.is_set():
+                self.start_error = error
+            elif not self.stopping.is_set():
+                self.on_error(str(error))
+        finally:
+            ready.set()
+            self.unregister()
+            if window:
+                api.DestroyWindow(window)
 
     def _sample(self, hwnd):
         # WM_TIMER can be delayed by mouse traffic and painting. Never touch Qt here.
@@ -155,16 +236,19 @@ class RawMouseCapture(QAbstractNativeEventFilter):
         if self.clipped:
             self.api.ClipCursor(None)
             self.clipped = False
-        if self.registered:
-            device = RawInputDevice(1, 2, 1, None)  # RIDEV_REMOVE requires NULL target
-            self.api.RegisterRawInputDevices(ctypes.byref(device), 1, ctypes.sizeof(device))
-            self.registered = False
+        self.unregister()
         if self.saved_cursor is not None:
             self.api.SetCursorPos(*self.saved_cursor)
             self.saved_cursor = None
         if self.hidden:
             QApplication.restoreOverrideCursor()
             self.hidden = False
+
+    def unregister(self):
+        if self.registered:
+            device = RawInputDevice(1, 2, 1, None)  # RIDEV_REMOVE requires NULL target
+            self.api.RegisterRawInputDevices(ctypes.byref(device), 1, ctypes.sizeof(device))
+            self.registered = False
 
     def poll_position(self):
         if not self.active or self.center is None:

@@ -68,6 +68,14 @@ final class GpuPreview {
     private int outputWidth, outputHeight;
     private long frameTimestamp, statsStart;
     volatile int desktopFrameRate = 60;
+    volatile boolean directRequested;
+
+    void invalidateFrame() throws Exception {
+        onThread(() -> {
+            hasFrame = false;
+            return null;
+        });
+    }
     private long nextVideoFrameNs;
     private int received, presented;
     private boolean closed;
@@ -329,14 +337,12 @@ final class GpuPreview {
     }
 
     private void presentVideo() {
-        if (desktopFrameRate == 30) {
-            // Advance a fixed deadline so slightly early callbacks don't halve the rate.
-            long now = System.nanoTime();
-            long interval = 1_000_000_000L / 30;
-            if (now + 3_000_000L < nextVideoFrameNs) return;
-            if (now - nextVideoFrameNs >= interval) nextVideoFrameNs = now;
-            nextVideoFrameNs += interval;
-        }
+        // Advance a fixed deadline so slightly early callbacks don't halve the rate.
+        long now = System.nanoTime();
+        long interval = 1_000_000_000L / desktopFrameRate;
+        if (now + 3_000_000L < nextVideoFrameNs) return;
+        if (now - nextVideoFrameNs >= interval) nextVideoFrameNs = now;
+        nextVideoFrameNs += interval;
         current(videoOutput);
         draw(width, height);
         require(EGLExt.eglPresentationTimeANDROID(display, videoOutput, System.nanoTime()), "设置桌面视频时间");

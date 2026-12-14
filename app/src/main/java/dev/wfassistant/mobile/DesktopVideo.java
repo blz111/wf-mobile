@@ -5,6 +5,7 @@ import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
+import android.os.Bundle;
 import android.os.PowerManager;
 import android.os.Process;
 import android.util.Log;
@@ -15,13 +16,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 
 final class DesktopVideo implements AutoCloseable {
     private static final String SOCKET = "wf-mobile-video-v1";
     private static final int MAGIC = 0x57465631; // WFV1
+    private static final int DIRECT_MAGIC = 0x57464431; // WFD1, only for clients requesting direct output
+    private final Predicate<Surface> route;
     private static final int BIT_RATE = 8_000_000;
     private static final String QTI_LOW_LATENCY = "vendor.qti-ext-enc-low-latency.enable";
     private final GpuPreview renderer;
@@ -30,9 +32,10 @@ final class DesktopVideo implements AutoCloseable {
     private volatile boolean closed;
     private LocalSocket connection;
 
-    DesktopVideo(GpuPreview renderer, PowerManager power) throws IOException {
+    DesktopVideo(GpuPreview renderer, PowerManager power, Predicate<Surface> route) throws IOException {
         this.renderer = renderer;
         this.power = power;
+        this.route = route;
         server = new LocalServerSocket(SOCKET);
     }
 
@@ -65,10 +68,6 @@ final class DesktopVideo implements AutoCloseable {
     private void encode(LocalSocket client) throws Exception {
         int width = VirtualGameSession.WIDTH, height = VirtualGameSession.HEIGHT;
         var output = new DataOutputStream(new BufferedOutputStream(client.getOutputStream()));
-        output.writeInt(MAGIC);
-        output.writeInt(width);
-        output.writeInt(height);
-        output.flush();
         PowerManager.WakeLock wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WarframeSurvival:DesktopVideo");
         wakeLock.acquire();
         try {
@@ -88,12 +87,20 @@ final class DesktopVideo implements AutoCloseable {
                     throw failure;
                 }
             }
+            boolean direct = false;
             try {
-                renderer.attachEncoder(surface);
+                direct = renderer.directRequested && route.test(surface);
+                if (!direct) renderer.attachEncoder(surface);
+                output.writeInt(direct ? DIRECT_MAGIC : MAGIC);
+                output.writeInt(width);
+                output.writeInt(height);
+                output.flush();
+                Log.i("WarframeDesktop", "Video route=" + (direct ? "direct" : "preview") + " fps=" + frameRate);
                 stream(output, encoder);
             } finally {
                 try {
-                    renderer.detachEncoder(surface);
+                    if (direct) route.test(null);
+                    else renderer.detachEncoder(surface);
                 } finally {
                     surface.release();
                     encoder.release();
@@ -110,6 +117,8 @@ final class DesktopVideo implements AutoCloseable {
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         format.setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate);
+        // Surface input may receive compositor updates faster than the game renders.
+        format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, frameRate);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
         format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
         if (lowLatency) {
@@ -136,24 +145,23 @@ final class DesktopVideo implements AutoCloseable {
     }
 
     private void stream(DataOutputStream output, MediaCodec encoder) throws Exception {
-        var packets = new ArrayBlockingQueue<Packet>(6);
+        var packets = new VideoQueue();
         var connected = new AtomicBoolean(true);
         Thread writer = new Thread(() -> write(output, packets, connected), "wf-desktop-video-out");
         writer.start();
         try {
             var info = new MediaCodec.BufferInfo();
-            byte[] configuration = null;
-            boolean configurationSent = false;
             while (!closed && connected.get()) {
                 int index = encoder.dequeueOutputBuffer(info, 100_000);
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    configuration = codecConfiguration(encoder.getOutputFormat());
-                    configurationSent = false;
+                    packets.configure(codecConfiguration(encoder.getOutputFormat()));
                 } else if (index >= 0) {
                     byte[] data = null;
                     try {
                         ByteBuffer buffer = encoder.getOutputBuffer(index);
                         if (buffer != null && info.size > 0) {
+                            if (packets.waitingForKey() && (info.flags & (MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                                    | MediaCodec.BUFFER_FLAG_KEY_FRAME)) == 0) continue;
                             data = new byte[info.size];
                             buffer.position(info.offset);
                             buffer.get(data);
@@ -163,14 +171,19 @@ final class DesktopVideo implements AutoCloseable {
                     }
                     if (data == null) continue;
                     if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                        configuration = data;
-                        configurationSent = false;
+                        packets.configure(data);
                     } else {
-                        if (!configurationSent && configuration != null && configuration.length > 0) {
-                            offer(packets, new Packet(Long.MIN_VALUE, configuration));
-                            configurationSent = true;
+                        boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                        if (!packets.offer(info.presentationTimeUs, data, key)) {
+                            Log.w("WarframeDesktop", "USB 视频发送积压，已清空队列并请求关键帧");
+                            Bundle params = new Bundle();
+                            params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                            try {
+                                encoder.setParameters(params);
+                            } catch (IllegalArgumentException | IllegalStateException error) {
+                                Log.w("WarframeDesktop", "请求关键帧失败，等待定期关键帧", error);
+                            }
                         }
-                        offer(packets, new Packet(info.presentationTimeUs, data));
                     }
                 }
             }
@@ -192,26 +205,28 @@ final class DesktopVideo implements AutoCloseable {
         return data.toByteArray();
     }
 
-    private static void offer(ArrayBlockingQueue<Packet> packets, Packet packet) throws IOException {
-        if (!packets.offer(packet)) throw new IOException("USB 视频发送积压");
-    }
-
-    private static void write(DataOutputStream output, ArrayBlockingQueue<Packet> packets,
+    private static void write(DataOutputStream output, VideoQueue packets,
                               AtomicBoolean connected) {
         try {
             while (connected.get()) {
-                Packet packet = packets.poll(1, TimeUnit.SECONDS);
+                VideoQueue.Packet packet = packets.poll();
+                if (packet != null && packet.configuration() != null && packet.configuration().length > 0) {
+                    output.writeLong(Long.MIN_VALUE);
+                    output.writeInt(packet.configuration().length);
+                    output.write(packet.configuration());
+                }
                 output.writeLong(packet == null ? 0 : packet.timestamp());
                 output.writeInt(packet == null ? 0 : packet.data().length);
                 if (packet != null) output.write(packet.data());
                 output.flush();
             }
-        } catch (IOException | InterruptedException error) {
+        } catch (IOException error) {
+            if (connected.getAndSet(false)) Log.w("WarframeDesktop", "USB 视频写入失败", error);
+        } catch (InterruptedException error) {
             connected.set(false);
+            Thread.currentThread().interrupt();
         }
     }
-
-    private record Packet(long timestamp, byte[] data) {}
 
     @Override public synchronized void close() {
         closed = true;
@@ -220,10 +235,6 @@ final class DesktopVideo implements AutoCloseable {
         } catch (IOException error) {
             Log.w("WarframeDesktop", "Could not close video client", error);
         }
-        try {
-            server.close();
-        } catch (IOException error) {
-            Log.w("WarframeDesktop", "Could not close video listener", error);
-        }
+        DesktopControl.closeListener(server);
     }
 }

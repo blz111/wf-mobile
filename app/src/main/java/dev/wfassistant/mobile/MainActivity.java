@@ -86,7 +86,7 @@ public final class MainActivity extends ComponentActivity {
     private GameConnection gameConnection;
     private TaskHistory taskHistory;
     private ISurvivalSession session;
-    private boolean visible, polling, expanded, touching, saving, hasGameFrame;
+    private boolean visible, polling, expanded, touching, saving, hasGameFrame, desktopDirect;
     private boolean takeoverActive, takeoverSwitching;
     private boolean closeBusy;
     private final boolean[] feedbackBusy = new boolean[2];
@@ -954,6 +954,8 @@ public final class MainActivity extends ComponentActivity {
                     if (session != active || !visible) return;
                     phase = currentPhase;
                     takeoverActive = takingOver;
+                    desktopDirect = snapshot.getBoolean("direct");
+                    if (desktopDirect && expanded) setExpanded(false);
                     lastSurvivalSeconds = survivalSeconds;
                     lastOxygenPercent = oxygenPercent;
                     if (showStatus(message) && expanded && message.startsWith("操作失败")) {
@@ -1111,7 +1113,7 @@ public final class MainActivity extends ComponentActivity {
             takeoverSwitching = false;
             closeBusy = false;
             session = active;
-            touching = hasGameFrame = false;
+            touching = hasGameFrame = desktopDirect = false;
             phase = VirtualGameSession.CLOSED;
             lastSurvivalSeconds = SurvivalClock.UNREADABLE;
             lastOxygenPercent = SurvivalAlerts.UNREADABLE;
@@ -1137,7 +1139,7 @@ public final class MainActivity extends ComponentActivity {
         boolean running = phase == VirtualGameSession.RUNNING;
         boolean connectedOrConnecting = gameConnection.bound();
         dashboard.updateService(connected, connectedOrConnecting);
-        boolean canStart = connected && (running || phase == VirtualGameSession.READY && !takeoverActive
+        boolean canStart = connected && (running || phase == VirtualGameSession.READY && !desktopDirect && !takeoverActive
                 && !takeoverSwitching && !gameConnection.hasBackgroundTask()
                 && (relicTask.isChecked() || macroTask.isChecked() || pauseTask.isChecked() || oxygenTask.isChecked()));
         taskBar.update(running, canStart, connected, connectedOrConnecting,
@@ -1160,7 +1162,7 @@ public final class MainActivity extends ComponentActivity {
 
     private void updateTakeoverControls() {
         boolean ready = session != null && (phase == VirtualGameSession.READY || phase == VirtualGameSession.RUNNING);
-        takeoverButton.setEnabled(ready && !takeoverSwitching);
+        takeoverButton.setEnabled(ready && !desktopDirect && !takeoverSwitching);
         takeoverButton.setAlpha(takeoverButton.isEnabled() ? 1 : 0.55f);
         String label = takeoverSwitching ? "正在切换…" : takeoverActive ? "停止接管" : "开始接管";
         if (!label.contentEquals(takeoverButton.getText())) takeoverButton.setText(label);

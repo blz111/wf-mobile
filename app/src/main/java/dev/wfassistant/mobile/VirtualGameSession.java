@@ -109,6 +109,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     private DesktopControl desktopControl;
     private DesktopVideo desktopVideo;
     private boolean desktopTakeover;
+    private volatile boolean desktopDirect;
     private volatile GpuPreview renderer;
     private Surface previewSurface;
     private int previewWidth, previewHeight;
@@ -165,7 +166,8 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         android.os.Bundle state = new android.os.Bundle();
         state.putInt("phase", phase);
         state.putBoolean("takeover", manualTakeover);
-        state.putString("status", message);
+        state.putBoolean("direct", desktopDirect);
+        state.putString("status", desktopDirect ? "PC 直连中，断开投屏后恢复手机预览" : message);
         state.putLong("seconds", lastSurvivalSeconds);
         state.putInt("oxygen", lastOxygenPercent);
         state.putBoolean("frame", hasFrame());
@@ -246,7 +248,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
 
     @Override public boolean hasFrame() {
         GpuPreview active = renderer;
-        return active != null && active.hasFrame();
+        return !desktopDirect && active != null && active.hasFrame();
     }
 
     @Override public void setPreviewSurface(Surface surface, int width, int height) {
@@ -335,27 +337,69 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
             logEvent("系统未授予虚拟屏始终解锁权限，已使用普通锁屏策略");
         }
         logEvent("虚拟屏已启用窗口白名单");
-        VirtualGameDisplay desktopDisplay = virtualGameDisplay;
-        try {
-            desktopControl = new DesktopControl(desktopDisplay, gameUid, renderer, enabled -> requestOnWorker(() -> {
-                if (virtualGameDisplay != desktopDisplay || desktopControl == null) return false;
-                if (enabled ? manualTakeover : !desktopTakeover) return false;
-                if (!changeManualTakeover(enabled)) return false;
-                desktopTakeover = enabled;
-                return true;
-            }));
-            desktopControl.start();
-        } catch (IOException error) {
-            Log.w("WarframeDesktop", "Could not open desktop control socket", error);
-        }
-        try {
-            desktopVideo = new DesktopVideo(renderer, shellContext.getSystemService(android.os.PowerManager.class));
-            desktopVideo.start();
-        } catch (IOException error) {
-            Log.w("WarframeDesktop", "Could not open desktop video socket", error);
-        }
+        startDesktopServices(virtualGameDisplay, 0);
         attachPreview();
         startDisplayKeepAlive(display.getDisplay());
+    }
+
+    private void startDesktopServices(VirtualGameDisplay desktopDisplay, int attempt) {
+        if (desktopDisplay == null || virtualGameDisplay != desktopDisplay) return;
+        if (desktopControl == null) {
+            try {
+                desktopControl = new DesktopControl(desktopDisplay, gameUid, renderer, enabled -> requestOnWorker(() -> {
+                    if (virtualGameDisplay != desktopDisplay || desktopControl == null) return false;
+                    if (enabled ? manualTakeover : !desktopTakeover) return false;
+                    if (!changeManualTakeover(enabled)) return false;
+                    desktopTakeover = enabled;
+                    return true;
+                }));
+                desktopControl.start();
+            } catch (IOException error) {
+                Log.w("WarframeDesktop", "Could not open desktop control socket", error);
+            }
+        }
+        if (desktopVideo == null) {
+            try {
+                desktopVideo = new DesktopVideo(renderer, shellContext.getSystemService(android.os.PowerManager.class),
+                        surface -> requestOnWorker(() -> routeDesktopVideo(desktopDisplay, surface)));
+                desktopVideo.start();
+            } catch (IOException error) {
+                Log.w("WarframeDesktop", "Could not open desktop video socket", error);
+            }
+        }
+        if (desktopControl != null && desktopVideo != null) return;
+        if (attempt == 0) logEvent("PC 连接服务未就绪，正在重试");
+        worker.schedule(() -> startDesktopServices(desktopDisplay, attempt + 1),
+                Math.min(5000, 250L << Math.min(attempt, 5)), TimeUnit.MILLISECONDS);
+    }
+
+    // Serialise display routing with task start, takeover and game shutdown.
+    private boolean routeDesktopVideo(VirtualGameDisplay owner, Surface encoder) {
+        if (virtualGameDisplay != owner || renderer == null) return false;
+        if (encoder != null && (desktopDirect || phase != READY || (manualTakeover && !desktopTakeover)
+                || releasingTasks != null
+                || pauseController.hasActiveInput())) return false;
+        try {
+            if (encoder != null) {
+                cancelTouches();
+                display.setSurface(encoder);
+                desktopDirect = true;
+            } else {
+                renderer.invalidateFrame();
+                display.setSurface(renderer.inputSurface());
+                desktopDirect = false;
+            }
+            return true;
+        } catch (Exception error) {
+            Log.w("WarframeDesktop", "Could not switch virtual display surface", error);
+            if (encoder == null) {
+                message = "恢复手机预览失败，正在重试";
+                worker.schedule(() -> {
+                    if (desktopDirect && virtualGameDisplay == owner) routeDesktopVideo(owner, null);
+                }, 500, TimeUnit.MILLISECONDS);
+            }
+            return false;
+        }
     }
 
     private void startDisplayKeepAlive(Display target) {
@@ -506,7 +550,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
 
     private Bitmap copyFrame() throws Exception {
         GpuPreview active = renderer;
-        return active == null ? null : active.screenshot();
+        return desktopDirect || active == null ? null : active.screenshot();
     }
 
     @Override public boolean saveScreenshot(ParcelFileDescriptor output) {
@@ -529,7 +573,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         queuedManualTouches.incrementAndGet();
         worker.execute(() -> {
             try {
-                if (phase != READY && phase != RUNNING) return;
+                if (desktopDirect || (phase != READY && phase != RUNNING)) return;
                 int masked = action & MotionEvent.ACTION_MASK;
                 if (masked == MotionEvent.ACTION_CANCEL) {
                     cancelTouches();
@@ -572,7 +616,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     @Override public boolean startSurvival(boolean relicEnabled, int limit, String macroJson, long pauseAtSeconds,
                                            int oxygenThreshold, boolean compact, boolean diagnostics) {
         return requestOnWorker(() -> {
-            if (phase != READY || manualTakeover) return false;
+            if (phase != READY || manualTakeover || desktopDirect) return false;
             if (limit < 0) {
                 message = "开核桃数需要是非负整数";
                 return false;
@@ -628,7 +672,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
     }
 
     @Override public boolean setManualTakeover(boolean enabled) {
-        return requestOnWorker(() -> !desktopTakeover && changeManualTakeover(enabled));
+        return requestOnWorker(() -> !desktopDirect && !desktopTakeover && changeManualTakeover(enabled));
     }
 
     private boolean changeManualTakeover(boolean enabled) {
@@ -1426,6 +1470,7 @@ public final class VirtualGameSession extends ISurvivalSession.Stub {
         desktopControl = null;
         if (desktopVideo != null) desktopVideo.close();
         desktopVideo = null;
+        desktopDirect = false;
         desktopTakeover = false;
         timedPause = null;
         lastSurvivalSeconds = SurvivalClock.UNREADABLE;

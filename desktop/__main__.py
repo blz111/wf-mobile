@@ -4,10 +4,10 @@ import time
 
 from PySide6.QtCore import QEvent, QRectF, QSettings, Qt, QTimer, Signal
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget
 
 from .raw_mouse import RawMouseCapture
-from .transport import Session, devices
+from .transport import Session, devices, log
 from .video_renderer import YuvRenderer, configure_graphics
 
 
@@ -98,18 +98,37 @@ class Window(QMainWindow):
         self.setWindowTitle('虚空中继 · Windows')
         self.resize(1100, 710)
         self.session = None
+        self.retry = QTimer(self, singleShot=True)
+        self.retry.timeout.connect(self.start_session)
+        self.video_grace = QTimer(self, singleShot=True, interval=2000)
+        self.video_grace.timeout.connect(self.release_capture)
+        self.retry_count = 0
+        self.target_device = None
+        self.online_since = None
         self.connected = self.requested = self.captured = False
         self.releasing = False
         self.frame_lock = threading.Lock()
         self.latest_frame = None
         self.frames_received = 0
         self.dx = self.dy = 0
-        self.raw_mouse = RawMouseCapture(self.move_mouse)
+        self.raw_mouse = RawMouseCapture(self.move_mouse, lambda msg: self.phone_event.emit('mouse_error', msg))
         self.preview = Preview()
-        self.raw_mode = QCheckBox('原始鼠标输入')
-        self.raw_mode.setToolTip('高回报率鼠标转视角卡顿时取消勾选。下次接管生效。')
         self.device = QComboBox()
         self.settings = QSettings('wf-mobile', 'desktop')
+        self.mouse_mode = QComboBox()
+        self.mouse_mode.addItem('低延迟 · 事件驱动', 'event')
+        self.mouse_mode.addItem('光标采样 · 4 ms', 'cursor')
+        self.mouse_mode.addItem('原始输入 · 4 ms', 'raw')
+        self.mouse_mode.setCurrentIndex(max(0, self.mouse_mode.findData(self.settings.value('mouseMode', 'event'))))
+        self.mouse_mode.currentIndexChanged.connect(
+            lambda: self.settings.setValue('mouseMode', self.mouse_mode.currentData()))
+        self.mouse_mode.setToolTip('F10 释放后可切换鼠标输入方式')
+        self.route = QComboBox()
+        self.route.addItem('直连', 'direct')
+        self.route.addItem('兼容', 'preview')
+        self.route.setCurrentIndex(max(0, self.route.findData(self.settings.value('route', 'direct'))))
+        self.route.currentIndexChanged.connect(lambda: self.settings.setValue('route', self.route.currentData()))
+        self.route.setToolTip('直连时暂停手机预览和截图。需要在手机上操作或启动任务时选兼容。')
         self.frame_rate = QComboBox()
         self.frame_rate.addItem('60 帧', 60)
         self.frame_rate.addItem('30 帧', 30)
@@ -128,10 +147,10 @@ class Window(QMainWindow):
         self.status = QLabel('请用 USB 连接手机，并在虚空中继中启动游戏。')
         self.status.setWordWrap(True)
         controls = QHBoxLayout()
-        for widget in (QLabel('USB 设备'), self.device, refresh, QLabel('投屏'), self.frame_rate,
+        for widget in (QLabel('USB 设备'), self.device, refresh, QLabel('投屏'), self.route, self.frame_rate,
                        self.connect_button, self.capture_button):
             controls.addWidget(widget)
-        controls.addWidget(self.raw_mode)
+        controls.addWidget(self.mouse_mode)
         controls.addStretch()
         self.fps = QLabel()
         controls.addWidget(self.fps)
@@ -141,7 +160,7 @@ class Window(QMainWindow):
         layout.addWidget(self.preview, 1)
         layout.addWidget(self.status)
         self.setCentralWidget(body)
-        self.phone_event.connect(self.handle_phone_event)
+        self.phone_event.connect(self.handle_phone_event, Qt.ConnectionType.QueuedConnection)
         self.frame_available.connect(self.present_latest_frame, Qt.ConnectionType.QueuedConnection)
         self.preview.render_error.connect(lambda message: self.status.setText('预览绘制失败 · ' + message))
         QApplication.instance().installEventFilter(self)
@@ -153,6 +172,8 @@ class Window(QMainWindow):
 
     def update_stats(self):
         now = time.monotonic()
+        if self.retry_count and self.online_since is not None and now - self.online_since >= 10:
+            self.retry_count = 0
         seconds = now - self.stats_start
         with self.frame_lock:
             received, self.frames_received = self.frames_received, 0
@@ -175,17 +196,50 @@ class Window(QMainWindow):
             self.device.setCurrentText(selected)
 
     def toggle_connection(self):
-        if self.session is not None:
-            self.release_capture()
-            self.session.stop()
+        if self.target_device is not None:
+            self.cancel_connection()
         elif self.device.currentText():
-            self.status.setText('正在连接虚拟屏…')
-            self.frames_received = self.preview.frames_drawn = 0
-            self.connect_button.setText('断开')
-            self.frame_rate.setEnabled(False)
-            self.session = Session(self.device.currentText(), self.receive_frame, self.phone_event.emit,
-                                   frame_rate=self.frame_rate.currentData())
-            self.session.start()
+            self.retry_count = 0
+            self.target_device = self.device.currentText()
+            self.start_session()
+
+    def start_session(self):
+        if self.target_device is None or self.session is not None:
+            return
+        self.status.setText('正在连接虚拟屏…' if not self.retry_count else f'正在恢复连接 · {self.retry_count}/3')
+        self.frames_received = self.preview.frames_drawn = 0
+        self.connect_button.setText('断开')
+        self.route.setEnabled(False)
+        self.frame_rate.setEnabled(False)
+        self.session = Session(self.target_device, self.receive_frame, self.phone_event.emit,
+                               frame_rate=self.frame_rate.currentData(), direct=self.route.currentData() == 'direct')
+        self.session.start()
+
+    def cancel_connection(self):
+        self.target_device = None
+        self.retry.stop()
+        self.video_grace.stop()
+        self.release_capture()
+        if self.session is not None:
+            self.session.stop()
+        else:
+            self.finish_connection(None)
+
+    def finish_connection(self, error):
+        self.target_device = None
+        self.connect_button.setText('连接')
+        self.route.setEnabled(True)
+        self.frame_rate.setEnabled(True)
+        self.status.setText('连接失败 · ' + error if error else '已断开')
+
+    def clear_video(self):
+        self.stats_timer.stop()
+        self.fps.clear()
+        self.connected = False
+        with self.frame_lock:
+            self.latest_frame = None
+        self.preview.frame = None
+        self.preview.update()
 
     def receive_frame(self, frame):
         if frame.format.name not in ('yuv420p', 'yuvj420p'):
@@ -198,23 +252,47 @@ class Window(QMainWindow):
             self.frame_available.emit()
 
     def handle_phone_event(self, event, value):
-        if event == 'ready':
+        if event == 'mouse_error':
+            self.release_capture()
+            self.status.setText(f'低延迟鼠标不可用 · {value}，请切换光标采样')
+            return
+        if event in ('ready', 'video_retry', 'capture') and self.target_device is None:
+            return
+        if event == 'video_retry':
+            self.clear_video()
+            self.frames_received = self.preview.frames_drawn = 0
+            if self.requested and not self.video_grace.isActive():
+                self.video_grace.start()
+            self.status.setText(f'视频中断，正在重连 · {value}/3')
+        elif event == 'lost':
+            self.clear_video()
+            self.video_grace.stop()
+            self.release_capture()
+            self.status.setText('连接中断 · ' + value)
+        elif event == 'ready':
+            self.video_grace.stop()
+            self.online_since = time.monotonic()
             self.connected = True
             self.stats_start = time.monotonic()
             self.stats_timer.start()
-            _, width, height = value
-            self.status.setText(f'已连接虚拟屏 · {width} × {height} · F10 接管键鼠')
+            _, width, height, direct = value
+            self.active_route = '直连' if direct else '兼容'
+            if not direct and self.route.currentData() == 'direct':
+                self.active_route = '已回退兼容'
+            action = 'F10 释放' if self.requested else 'F10 接管键鼠'
+            self.status.setText(f'{self.active_route} · 已连接虚拟屏 · {width} × {height} · {action}')
         elif event == 'capture':
             start, accepted = value
             if not start:
                 self.releasing = False
             elif accepted and self.requested and self.isActiveWindow():
                 try:
-                    self.raw_mouse.start(int(self.winId()), raw=self.raw_mode.isChecked())
+                    self.raw_mouse.start(int(self.winId()), self.mouse_mode.currentData())
+                    self.mouse_mode.setEnabled(False)
                     self.captured = True
-                    if self.raw_mouse.registered:
+                    if self.raw_mouse.installed:
                         self.timer.start()
-                    self.status.setText('正在转发键鼠 · 若仍显示触屏按钮，轻按 W · F10 释放')
+                    self.status.setText(f'{self.active_route} · 正在转发键鼠 · 若仍显示触屏按钮，轻按 W · F10 释放')
                 except Exception as error:
                     self.release_capture()
                     self.status.setText(str(error))
@@ -225,30 +303,29 @@ class Window(QMainWindow):
                     self.requested = False
                     self.status.setText('手机端未能接管，请确认游戏预览已打开')
         elif event == 'closed':
-            self.stats_timer.stop()
-            self.fps.clear()
-            self.connected = False
+            self.clear_video()
+            self.video_grace.stop()
             self.release_capture()
             self.releasing = False
             self.session = None
-            self.connect_button.setText('连接')
-            self.frame_rate.setEnabled(True)
-            with self.frame_lock:
-                self.latest_frame = None
-            self.preview.frame = None
-            self.preview.update()
-            if not self.status.text().startswith('连接失败'):
-                self.status.setText('已断开')
-        elif event == 'error':
-            self.release_capture()
-            self.status.setText('连接失败 · ' + value)
+            # Retry only a previously working session, always on the same USB device.
+            retryable = self.online_since is not None or self.retry_count > 0
+            self.online_since = None
+            if value and self.target_device and retryable and self.retry_count < 3:
+                self.retry_count += 1
+                log.info('重建整条连接 %d/3', self.retry_count)
+                self.status.setText(f'等待重连 {self.retry_count}/3 · {value}')
+                self.connect_button.setText('取消重连')
+                self.retry.start(1000 << (self.retry_count - 1))
+            else:
+                self.finish_connection(value if self.target_device else None)
         self.capture_button.setText('停止接管  F10' if self.requested else '开始接管  F10')
-        self.capture_button.setEnabled(self.connected and self.preview.frame is not None)
+        self.capture_button.setEnabled(self.requested or (self.connected and self.preview.frame is not None))
 
     def toggle_capture(self):
         if self.requested:
             self.release_capture()
-            self.status.setText('投屏中 · F10 接管键鼠')
+            self.status.setText(f'{self.active_route}投屏中 · F10 接管键鼠')
         elif self.connected and self.preview.frame is not None and not self.releasing:
             self.requested = True
             self.session.send(b'S')
@@ -258,6 +335,7 @@ class Window(QMainWindow):
         self.captured = False
         self.timer.stop()
         self.raw_mouse.stop()
+        self.mouse_mode.setEnabled(True)
         if self.requested and self.session is not None:
             self.session.send(b'E')
             self.releasing = True
@@ -326,9 +404,7 @@ class Window(QMainWindow):
         return False
 
     def closeEvent(self, event):
-        self.release_capture()
-        if self.session is not None:
-            self.session.stop()
+        self.cancel_connection()
         super().closeEvent(event)
 
 
